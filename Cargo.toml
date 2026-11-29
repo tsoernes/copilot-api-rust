@@ -42,15 +42,23 @@ tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 tower = { version = "0.5", features = ["util"] }
 
 [profile.dev]
+debug = 1
+incremental = true
+
+[profile.dev.package."*"]
 debug = 0
-strip = "debuginfo"
-incremental = false
 
 [profile.test]
+debug = 1
+incremental = true
+
+[profile.test.package."*"]
 debug = 0
-strip = "debuginfo"
-incremental = false
 
 [profile.release]
 strip = "symbols"
 incremental = false
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }{ archive-suffix }"
+bin-dir = "{ name }-v{ version }-{ target }/{ bin }{ binary-ext }"

@@ -44,14 +44,26 @@ This is the basic Copilot-focused subset currently implemented; it does not prov
 
 ## Build and run
 
-Install the published crate:
+Install a prebuilt binary without compiling it locally:
+
+```fish
+cargo binstall copilot-api-rust
+```
+
+`cargo-binstall` selects the appropriate GitHub release asset for Linux,
+macOS, or Windows. Install it first with `cargo install cargo-binstall`, or
+download the matching archive directly from the GitHub Releases page and
+verify the adjacent `.sha256` checksum.
+
+To compile and install the published crate with Cargo:
 
 ```fish
 cargo install copilot-api-rust
 ```
 
-GitHub releases publish the corresponding crate version to crates.io after
-the release workflow passes formatting, tests, Clippy, and packaging checks.
+Each GitHub release publishes prebuilt Linux, macOS, and Windows binaries and
+the corresponding source crate to crates.io after formatting, tests, Clippy,
+and packaging checks pass.
 
 To build from this repository instead:
 

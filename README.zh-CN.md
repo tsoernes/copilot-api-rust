@@ -8,6 +8,21 @@ WebSocket、管理功能、插件和桌面应用。使用前请阅读
 
 ## 构建和运行
 
+无需本地编译，可安装预编译二进制文件：
+
+```fish
+cargo binstall copilot-api-rust
+```
+
+也可以从 GitHub Releases 下载对应平台的压缩包，并验证随附的 `.sha256` 文件。
+如需从 crates.io 编译安装，请使用：
+
+```fish
+cargo install copilot-api-rust
+```
+
+从本仓库构建：
+
 ```fish
 cargo build --locked --release
 ./target/release/copilot-api-rust auth
