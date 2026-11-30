@@ -44,26 +44,29 @@ This is the basic Copilot-focused subset currently implemented; it does not prov
 
 ## Build and run
 
-Install a prebuilt binary without compiling it locally:
+Install a prebuilt Linux x64 binary without compiling it locally:
 
 ```fish
-cargo binstall copilot-api-rust
+set version 0.1.0
+set archive copilot-api-rust-v$version-x86_64-unknown-linux-gnu.tar.gz
+set base https://github.com/tsoernes/copilot-api-rust/releases/download/v$version
+curl -fLO $base/$archive
+curl -fLO $base/$archive.sha256
+sha256sum -c $archive.sha256
+tar -xzf $archive
+mkdir -p ~/.local/bin
+install -m 755 copilot-api-rust-v$version-x86_64-unknown-linux-gnu/copilot-api-rust ~/.local/bin/copilot-api-rust
 ```
 
-`cargo-binstall` selects the appropriate GitHub release asset for Linux,
-macOS, or Windows. Install it first with `cargo install cargo-binstall`, or
-download the matching archive directly from the GitHub Releases page and
-verify the adjacent `.sha256` checksum.
+Available `v0.1.0` archives cover Linux x64/ARM64, Apple Silicon macOS, and
+Windows x64. Choose the matching archive from the
+[GitHub Releases page](https://github.com/tsoernes/copilot-api-rust/releases/tag/v0.1.0)
+and verify its adjacent `.sha256` file.
 
-To compile and install the published crate with Cargo:
-
-```fish
-cargo install copilot-api-rust
-```
-
-Each GitHub release publishes prebuilt Linux, macOS, and Windows binaries and
-the corresponding source crate to crates.io after formatting, tests, Clippy,
-and packaging checks pass.
+The source crate is currently **not published to crates.io**: release
+publication is blocked by the crates.io account's unverified email. Therefore
+`cargo install copilot-api-rust` and registry-based `cargo binstall
+copilot-api-rust` do not work yet; use the GitHub prebuilt archives above.
 
 To build from this repository instead:
 
