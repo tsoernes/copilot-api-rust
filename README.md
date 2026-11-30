@@ -25,6 +25,34 @@ were warm. Large request bodies and concurrent traffic can raise any result.
 
 [View the screenshot gallery of all six monitor panes](docs/monitor-gallery.md) · overview is a saved live capture; other panes use synthetic data
 
+## One-command install, sign in, and launch
+
+On Linux or macOS, install the latest checksummed release, run GitHub device
+sign-in when credentials are missing, and open the combined server + terminal
+monitor:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/tsoernes/copilot-api-rust/rust-port/install.sh | bash
+```
+
+The script installs to `~/.local/bin`, prints GitHub's device-login URL and
+code when needed, and then runs `copilot-api-rust monitor`. The monitor reuses
+an API already running on `127.0.0.1:4141`; otherwise it starts one and stops
+that child when you quit.
+
+Review the installer before running it:
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/tsoernes/copilot-api-rust/rust-port/install.sh
+less install.sh
+bash install.sh
+```
+
+To install without signing in or opening the monitor, set
+`COPILOT_API_RUST_INSTALL_ONLY=1`. The installer is available for Linux and
+macOS on x86_64 and ARM64. Windows users should use `cargo-binstall` or the
+release ZIP below.
+
 ## What this provides from Copilot API
 
 - GitHub Copilot device sign-in, token reuse, and token refresh.

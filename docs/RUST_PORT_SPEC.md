@@ -9,6 +9,7 @@
 - Consider low memory usage, but do not over-optimize. (User, 2026-11-20.)
 - Keep the repository target directory reasonably small without disabling incremental compilation: retain line-level dev/test debug information for the application, suppress dependency debuginfo, enable incremental dev/test builds, strip release symbols, and clean obsolete task-owned Cargo output rather than retaining many duplicate binaries. (User, 2026-11-29; supersedes the 2026-11-28 disk policy.)
 - Publish installable prebuilt release binaries for supported desktop/server platforms in addition to the source crate, so users can install without a local Rust compilation. (User, 2026-11-29.)
+- Put a one-command curl installer at the top of the README. It must install the latest checksummed release, launch GitHub device authentication when credentials are missing, and then start the combined server and terminal monitor. (User, 2026-11-30.)
 - Implement usage monitoring like the original project. (User, 2026-11-20.)
 - Implement GitHub sign-in if it is not already present. (User, 2026-11-20.)
 - Implement a rich terminal UI for monitoring. Start the server and dashboard together; prioritize an overview, quota, models and recent requests, with a five-second refresh. (User, 2026-11-20.)
