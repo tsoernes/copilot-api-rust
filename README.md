@@ -63,10 +63,27 @@ Windows x64. Choose the matching archive from the
 [GitHub Releases page](https://github.com/tsoernes/copilot-api-rust/releases/tag/v0.1.0)
 and verify its adjacent `.sha256` file.
 
-The source crate is currently **not published to crates.io**: release
-publication is blocked by the crates.io account's unverified email. Therefore
-`cargo install copilot-api-rust` and registry-based `cargo binstall
-copilot-api-rust` do not work yet; use the GitHub prebuilt archives above.
+The crate is published on [crates.io](https://crates.io/crates/copilot-api-rust).
+Install a prebuilt binary with `cargo-binstall` (recommended when a matching
+release asset is available):
+
+```fish
+cargo binstall copilot-api-rust@0.1.0
+```
+
+This downloads the matching GitHub Release archive for the current platform;
+it does not compile the Rust source. To install or update `cargo-binstall`
+itself, follow the [official cargo-binstall installation instructions](https://github.com/cargo-bins/cargo-binstall#installation).
+The release assets also include adjacent `.sha256` files for manual verification.
+`cargo-binstall` verifies its downloads over HTTPS and provides optional signing
+verification, but this project currently publishes no signatures, so use
+`--only-signed` only after signing support is added.
+
+To compile from crates.io instead:
+
+```fish
+cargo install copilot-api-rust@0.1.0 --locked
+```
 
 To build from this repository instead:
 
