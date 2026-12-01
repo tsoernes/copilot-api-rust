@@ -746,6 +746,34 @@ fn quota_period_progress(reset_at: i64, now_seconds: i64) -> Option<QuotaPeriodP
     })
 }
 
+fn quota_period_label(
+    progress: QuotaPeriodProgress,
+    reset_at: i64,
+    estimate: &str,
+    now_seconds: i64,
+) -> String {
+    let elapsed = format!(
+        "~{}/{}d elapsed",
+        progress.elapsed_days, progress.total_days
+    );
+    let eta_seconds = if estimate == "<1m" {
+        Some(60)
+    } else {
+        parse_runout_eta_seconds(estimate)
+    };
+    let Some(eta_seconds) = eta_seconds else {
+        return elapsed;
+    };
+    let runout_at = now_seconds.saturating_add(eta_seconds);
+    if runout_at > reset_at {
+        return elapsed;
+    }
+    let Some(runout_date) = Local.timestamp_opt(runout_at, 0).single() else {
+        return elapsed;
+    };
+    format!("{elapsed} · est. runout {}", runout_date.format("%b %-d"))
+}
+
 struct QuotaRefreshForecast {
     detail: String,
     compact: String,
@@ -1073,7 +1101,14 @@ fn quota(frame: &mut Frame<'_>, area: Rect, view: &View<'_>) {
         } else {
             None
         };
-        groups.push((name, lines, unlimited, used, period_progress));
+        let period_label = period_progress.and_then(|progress| {
+            let reset_at = window.get("resetAt")?.as_i64()?;
+            Some((
+                progress,
+                quota_period_label(progress, reset_at, runout, now_seconds),
+            ))
+        });
+        groups.push((name, lines, unlimited, used, period_label));
     }
     let compact_required = groups
         .iter()
@@ -1199,7 +1234,8 @@ fn quota(frame: &mut Frame<'_>, area: Rect, view: &View<'_>) {
         } else {
             frame.render_widget(Paragraph::new("Percentage: —"), usage_area);
         }
-        if let (Some(progress), Some(period_area)) = (period_progress, period_area) {
+        if let (Some((progress, period_label)), Some(period_area)) = (period_progress, period_area)
+        {
             frame.render_widget(
                 Gauge::default()
                     .block(panel("Quota period · estimated"))
@@ -1207,10 +1243,7 @@ fn quota(frame: &mut Frame<'_>, area: Rect, view: &View<'_>) {
                     .gauge_style(Style::default().fg(ACCENT).bg(Color::Reset))
                     .ratio(progress.ratio)
                     .label(Span::styled(
-                        format!(
-                            "~{}/{}d elapsed",
-                            progress.elapsed_days, progress.total_days
-                        ),
+                        period_label,
                         Style::default()
                             .fg(Color::Black)
                             .bg(Color::White)
@@ -2749,11 +2782,34 @@ mod tests {
         );
         let period_label_row = display_lines
             .iter()
-            .position(|line| line.contains(&period_label))
+            .position(|line| line.contains(&period_label) && line.contains("est. runout"))
             .expect("period progress label should be rendered");
         assert_eq!(period_label_row, period_top + 1, "{display}");
         assert_high_contrast_label(&terminal, &display, &period_label);
         assert_gauge_track_uses_terminal_background(&terminal, &display, &period_label);
+    }
+
+    #[test]
+    fn quota_period_label_only_adds_runout_before_refresh() {
+        let reset_at = Utc
+            .with_ymd_and_hms(2026, 12, 15, 0, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp();
+        let now = Utc
+            .with_ymd_and_hms(2026, 12, 10, 0, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp();
+        let progress = quota_period_progress(reset_at, now).unwrap();
+        assert_eq!(
+            quota_period_label(progress, reset_at, "~2d 3h", now),
+            "~25/30d elapsed · est. runout Dec 12"
+        );
+        assert_eq!(
+            quota_period_label(progress, reset_at, "~7d 0h", now),
+            "~25/30d elapsed"
+        );
     }
 
     #[test]
