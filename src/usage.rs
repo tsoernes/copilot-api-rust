@@ -20,6 +20,7 @@ const QUOTA_SAMPLE_BUCKET_MS: i64 = 5 * 60 * 1000;
 const QUOTA_RUNOUT_LOOKBACK_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 const QUOTA_RUNOUT_MIN_SPAN_MS: i64 = 10 * 60 * 1000;
 const MAX_QUOTA_WINDOW_KEY_BYTES: usize = 2048;
+const MAX_QUOTA_HISTORY_PERIODS: usize = 24;
 
 #[derive(Clone, Copy, Debug)]
 struct QuotaSnapshotPoint {
@@ -38,8 +39,13 @@ struct QuotaRunout {
 struct QuotaWindowSnapshot {
     index: usize,
     key: Option<String>,
+    history_key: Option<String>,
     remaining: Option<f64>,
     unlimited: bool,
+    reset_at: Option<i64>,
+    limit: Option<f64>,
+    used: Option<f64>,
+    used_percent: Option<f64>,
 }
 
 /// One upstream-reported usage observation. All-zero tokens without reported AIU are ignored.
@@ -120,6 +126,26 @@ fn quota_snapshot_key(
         .map(str::to_owned);
     let limit = window.get("limit").map(Value::to_string);
     let key = serde_json::to_string(&(plan, token_based, identity, unit, reset, limit))?;
+    Ok((key.len() <= MAX_QUOTA_WINDOW_KEY_BYTES).then_some(key))
+}
+
+fn quota_history_key(
+    plan: Option<&str>,
+    token_based: Option<bool>,
+    window: &Value,
+    index: usize,
+) -> Result<Option<String>> {
+    let identity = window
+        .get("id")
+        .and_then(Value::as_str)
+        .or_else(|| window.get("name").and_then(Value::as_str))
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("window-{index}"));
+    let unit = window
+        .get("unit")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let key = serde_json::to_string(&(plan, token_based, identity, unit))?;
     Ok((key.len() <= MAX_QUOTA_WINDOW_KEY_BYTES).then_some(key))
 }
 
@@ -302,8 +328,60 @@ impl UsageStore {
             remaining REAL NOT NULL,
             PRIMARY KEY (window_key, bucket_start_ms)
         ) WITHOUT ROWID;
-        CREATE INDEX IF NOT EXISTS rust_quota_observed ON rust_quota_snapshots(observed_at_ms);",
+        CREATE INDEX IF NOT EXISTS rust_quota_observed ON rust_quota_snapshots(observed_at_ms);
+        CREATE TABLE IF NOT EXISTS rust_quota_periods (
+            history_key TEXT NOT NULL,
+            reset_at INTEGER NOT NULL,
+            observed_at_ms INTEGER NOT NULL,
+            unit TEXT,
+            quota_limit REAL,
+            remaining REAL,
+            used REAL,
+            used_percent REAL,
+            unlimited INTEGER NOT NULL,
+            PRIMARY KEY (history_key, reset_at)
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS rust_quota_period_reset
+            ON rust_quota_periods(history_key, reset_at DESC);",
         )?;
+        let period_columns = {
+            let mut columns = tx.prepare("PRAGMA table_info(rust_quota_periods)")?;
+            let names = columns.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            })?;
+            names.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let expected_period_columns = [
+            ("history_key", "TEXT", 1, 1),
+            ("reset_at", "INTEGER", 1, 2),
+            ("observed_at_ms", "INTEGER", 1, 0),
+            ("unit", "TEXT", 0, 0),
+            ("quota_limit", "REAL", 0, 0),
+            ("remaining", "REAL", 0, 0),
+            ("used", "REAL", 0, 0),
+            ("used_percent", "REAL", 0, 0),
+            ("unlimited", "INTEGER", 1, 0),
+        ];
+        if period_columns.len() != expected_period_columns.len()
+            || period_columns.iter().zip(expected_period_columns).any(
+                |(
+                    (name, column_type, not_null, primary_key),
+                    (expected_name, expected_type, expected_not_null, expected_primary_key),
+                )| {
+                    name != expected_name
+                        || !column_type.eq_ignore_ascii_case(expected_type)
+                        || *not_null != expected_not_null
+                        || *primary_key != expected_primary_key
+                },
+            )
+        {
+            bail!("usage database quota period table has an unsupported schema");
+        }
         let quota_columns = {
             let mut columns = tx.prepare("PRAGMA table_info(rust_quota_snapshots)")?;
             let names = columns.query_map([], |row| {
@@ -347,6 +425,15 @@ impl UsageStore {
             .map_err(|_| anyhow!("usage database lock poisoned"))
     }
 
+    fn quota_window_unit(quota: &Value, index: usize) -> Option<&str> {
+        quota
+            .get("windows")?
+            .as_array()?
+            .get(index)?
+            .get("unit")?
+            .as_str()
+    }
+
     /// Persist the current GitHub quota balances and attach multi-day runout estimates.
     /// Only numeric balances and quota-window identity are stored; no account or credential data.
     pub fn record_quota_snapshots(&self, quota: &mut Value) -> Result<()> {
@@ -357,7 +444,10 @@ impl UsageStore {
         let Some(windows) = quota.get("windows").and_then(Value::as_array) else {
             return Ok(());
         };
-        let plan = quota.get("planType").and_then(Value::as_str);
+        let plan = quota
+            .get("planType")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         let token_based = quota.get("tokenBasedBilling").and_then(Value::as_bool);
         let snapshots: Vec<_> = windows
             .iter()
@@ -377,12 +467,17 @@ impl UsageStore {
                             .and_then(Value::as_f64)
                             .filter(|value| value.is_finite())
                     });
-                let key = quota_snapshot_key(plan, token_based, window, index)?;
+                let key = quota_snapshot_key(plan.as_deref(), token_based, window, index)?;
                 Ok(QuotaWindowSnapshot {
                     index,
                     key,
+                    history_key: quota_history_key(plan.as_deref(), token_based, window, index)?,
                     remaining,
                     unlimited,
+                    reset_at: window.get("resetAt").and_then(Value::as_i64),
+                    limit: window.get("limit").and_then(Value::as_f64),
+                    used: window.get("used").and_then(Value::as_f64),
+                    used_percent: window.get("usedPercent").and_then(Value::as_f64),
                 })
             })
             .collect::<Result<_>>()?;
@@ -401,6 +496,42 @@ impl UsageStore {
         )?;
 
         for snapshot in snapshots {
+            if let (Some(history_key), Some(reset_at)) =
+                (snapshot.history_key.as_deref(), snapshot.reset_at)
+            {
+                tx.execute(
+                    "INSERT INTO rust_quota_periods
+                     (history_key, reset_at, observed_at_ms, unit, quota_limit, remaining, used, used_percent, unlimited)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     ON CONFLICT(history_key, reset_at) DO UPDATE SET
+                       observed_at_ms = excluded.observed_at_ms,
+                       unit = excluded.unit,
+                       quota_limit = excluded.quota_limit,
+                       remaining = excluded.remaining,
+                       used = excluded.used,
+                       used_percent = excluded.used_percent,
+                       unlimited = excluded.unlimited",
+                    params![
+                        history_key,
+                        reset_at,
+                        now_ms,
+                        Self::quota_window_unit(quota, snapshot.index),
+                        snapshot.limit,
+                        snapshot.remaining,
+                        snapshot.used,
+                        snapshot.used_percent,
+                        i64::from(snapshot.unlimited),
+                    ],
+                )?;
+                tx.execute(
+                    "DELETE FROM rust_quota_periods
+                     WHERE history_key = ? AND reset_at NOT IN (
+                       SELECT reset_at FROM rust_quota_periods
+                       WHERE history_key = ? ORDER BY reset_at DESC LIMIT ?
+                     )",
+                    params![history_key, history_key, MAX_QUOTA_HISTORY_PERIODS as i64],
+                )?;
+            }
             let estimate = if snapshot.unlimited {
                 if let Some(key) = snapshot.key {
                     tx.execute(
@@ -465,6 +596,7 @@ impl UsageStore {
             estimates.push((snapshot.index, estimate));
         }
         tx.commit()?;
+        drop(db);
 
         if let Some(windows) = quota.get_mut("windows").and_then(Value::as_array_mut) {
             for (index, estimate) in estimates {
@@ -484,6 +616,71 @@ impl UsageStore {
                         object.remove("runoutEstimateSampleCount");
                     }
                 }
+            }
+        }
+        let history_requests: Vec<_> = quota
+            .get("windows")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter_map(|(index, window)| {
+                let reset_at = window.get("resetAt").and_then(Value::as_i64)?;
+                let key = quota_history_key(plan.as_deref(), token_based, window, index)
+                    .ok()
+                    .flatten()?;
+                Some((index, key, reset_at))
+            })
+            .collect();
+        let db = self.lock()?;
+        for (index, history_key, reset_at) in history_requests {
+            let rows = {
+                let mut statement = db.prepare(
+                    "SELECT reset_at, observed_at_ms, unit, quota_limit, remaining, used, used_percent, unlimited
+                     FROM rust_quota_periods
+                     WHERE history_key = ? AND reset_at < ?
+                     ORDER BY reset_at DESC LIMIT ?",
+                )?;
+                statement
+                    .query_map(
+                        params![history_key, reset_at, MAX_QUOTA_HISTORY_PERIODS as i64],
+                        |row| {
+                            let mut value = json!({
+                                "resetAt": row.get::<_, i64>(0)?,
+                                "recordedAtMs": row.get::<_, i64>(1)?,
+                                "unlimited": row.get::<_, i64>(7)? != 0,
+                            });
+                            let object = value.as_object_mut().expect("constructed object");
+                            for (name, column) in [
+                                ("unit", 2),
+                                ("limit", 3),
+                                ("remaining", 4),
+                                ("used", 5),
+                                ("usedPercent", 6),
+                            ] {
+                                if name == "unit" {
+                                    if let Some(item) = row.get::<_, Option<String>>(column)? {
+                                        object.insert(name.into(), json!(item));
+                                    }
+                                } else if let Some(item) = row.get::<_, Option<f64>>(column)?
+                                    && item.is_finite()
+                                {
+                                    object.insert(name.into(), json!(item));
+                                }
+                            }
+                            Ok(value)
+                        },
+                    )?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            if !rows.is_empty()
+                && let Some(window) = quota
+                    .get_mut("windows")
+                    .and_then(Value::as_array_mut)
+                    .and_then(|windows| windows.get_mut(index))
+                    .and_then(Value::as_object_mut)
+            {
+                window.insert("previousPeriods".into(), Value::Array(rows));
             }
         }
         Ok(())
@@ -919,6 +1116,43 @@ mod tests {
             assert_eq!(count, 1);
         }
         std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn quota_history_attaches_previous_completed_periods() -> Result<()> {
+        let store = UsageStore::in_memory()?;
+        let november = 1_795_708_800_i64;
+        let december = 1_796_313_600_i64;
+        let mut previous = quota_value(20.0);
+        previous["windows"][0]["resetAt"] = json!(november);
+        previous["windows"][0]["used"] = json!(180000.0);
+        previous["windows"][0]["usedPercent"] = json!(90.0);
+        previous["windows"][0]["limit"] = json!(200000.0);
+        store.record_quota_snapshots_at(&mut previous, 1_790_000_000_000)?;
+
+        let mut current = quota_value(950.0);
+        current["windows"][0]["resetAt"] = json!(december);
+        store.record_quota_snapshots_at(&mut current, 1_795_000_000_000)?;
+        assert_eq!(
+            current["windows"][0]["previousPeriods"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            current["windows"][0]["previousPeriods"][0]["used"],
+            180000.0
+        );
+        assert_eq!(
+            current["windows"][0]["previousPeriods"][0]["usedPercent"],
+            90.0
+        );
+        assert_eq!(
+            current["windows"][0]["previousPeriods"][0]["limit"],
+            200000.0
+        );
         Ok(())
     }
 

@@ -204,6 +204,10 @@ fn decimal(value: Option<&Value>) -> String {
         .unwrap_or_else(|| "—".into())
 }
 
+fn quota_quantity_some(value: &Value) -> Option<String> {
+    value.is_number().then(|| quota_quantity(Some(value)))
+}
+
 fn quota_quantity(value: Option<&Value>) -> String {
     let Some(value) = value else {
         return "—".into();
@@ -1016,7 +1020,38 @@ fn quota(frame: &mut Frame<'_>, area: Rect, view: &View<'_>) {
         } else {
             format!("Forecast: {}", forecast.compact)
         };
-        let lines = vec![
+        let previous_periods = window
+            .get("previousPeriods")
+            .and_then(Value::as_array)
+            .map(|periods| {
+                periods
+                    .iter()
+                    .take(6)
+                    .filter_map(|period| {
+                        let reset_at = period.get("resetAt")?.as_i64()?;
+                        let reset = Utc.timestamp_opt(reset_at, 0).single()?.format("%Y-%m-%d");
+                        let used = period.get("used").and_then(quota_quantity_some);
+                        let limit = period.get("limit").and_then(quota_quantity_some);
+                        let percentage = period
+                            .get("usedPercent")
+                            .and_then(Value::as_f64)
+                            .filter(|value| value.is_finite());
+                        let used_line = match (used, limit) {
+                            (Some(used), Some(limit)) => format!("{used} / {limit}"),
+                            (Some(used), None) => used,
+                            _ => "—".into(),
+                        };
+                        let percent_line = percentage
+                            .map(|value| format!("{value:.1}%"))
+                            .unwrap_or_else(|| "—".into());
+                        Some(format!(
+                            "  {reset} · {used_line} used · {percent_line} of quota"
+                        ))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let mut lines = vec![
             format!("{unit} · reset: {reset}"),
             format!(
                 "Used (derived): {} / Limit: {limit}",
@@ -1025,6 +1060,10 @@ fn quota(frame: &mut Frame<'_>, area: Rect, view: &View<'_>) {
             remaining_line,
             forecast_line,
         ];
+        if !previous_periods.is_empty() {
+            lines.push("Previous periods (newest first):".into());
+            lines.extend(previous_periods);
+        }
         let lines = wrap_physical_lines(lines, width);
         let period_progress = if !unlimited && used.is_some() {
             window
@@ -2842,6 +2881,40 @@ mod tests {
         }
         assert_eq!(quota_quantity(Some(&json!(-0.25))), "-0.25");
         assert_eq!(quota_quantity(Some(&json!(600.25))), "600.25");
+    }
+
+    #[test]
+    fn quota_shows_previous_period_credits_and_percentages() {
+        let null = Value::Null;
+        let reset_at = Utc::now().timestamp() + 20 * 24 * 60 * 60;
+        let quota = json!({"windows":[{
+            "name":"Premium",
+            "unit":"credits",
+            "usedPercent":5.0,
+            "used":10000,
+            "limit":200000,
+            "remaining":190000,
+            "resetAt":reset_at,
+            "previousPeriods":[{
+                "resetAt":reset_at - 30 * 24 * 60 * 60,
+                "used":180000,
+                "limit":200000,
+                "usedPercent":90.0
+            }]
+        }]});
+        let mut v = view(&null, &null, &null, &quota);
+        v.tab = 1;
+        let mut terminal = Terminal::new(TestBackend::new(178, 46)).unwrap();
+        terminal.draw(|f| render(f, &v)).unwrap();
+        let display = render_text(&terminal);
+        assert!(
+            display.contains("Previous periods (newest first):"),
+            "{display}"
+        );
+        assert!(
+            display.contains("180,000 / 200,000 used · 90.0% of quota"),
+            "{display}"
+        );
     }
 
     #[test]
