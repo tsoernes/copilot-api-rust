@@ -633,6 +633,17 @@ impl PreparedPayload {
 }
 
 fn strip_opaque_responses_state(value: &mut Value) -> usize {
+    fn is_local_model_routing_call(object: &serde_json::Map<String, Value>) -> bool {
+        object
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| kind.ends_with("_call"))
+            && matches!(
+                object.get("name").and_then(Value::as_str),
+                Some("codex_route_model" | "codex_escalate_to_regular_model")
+            )
+    }
+
     fn has_portable_encrypted_function_args(object: &serde_json::Map<String, Value>) -> bool {
         match object.get("encrypted_function_args") {
             Some(Value::Array(values)) => !values.is_empty(),
@@ -744,6 +755,40 @@ fn strip_opaque_responses_state(value: &mut Value) -> usize {
 
     let mut removed = 0usize;
     if let Some(input) = value.get_mut("input") {
+        // Adaptive model-routing calls are local Codex control traffic. Do not
+        // replay them to Copilot, where a different model can repeatedly call
+        // the same control tool until it reaches a provider message limit.
+        let mut local_routing_call_ids = std::collections::BTreeSet::new();
+        if let Some(items) = input.as_array() {
+            for item in items {
+                if let Some(object) = item.as_object()
+                    && is_local_model_routing_call(object)
+                    && let Some(call_id) = object.get("call_id").and_then(Value::as_str)
+                {
+                    local_routing_call_ids.insert(call_id.to_owned());
+                }
+            }
+        }
+        if let Some(items) = input.as_array_mut() {
+            let original = items.len();
+            items.retain(|item| {
+                let Some(object) = item.as_object() else {
+                    return true;
+                };
+                if is_local_model_routing_call(object) {
+                    return false;
+                }
+                !item
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|kind| kind.ends_with("_output"))
+                    || !item
+                        .get("call_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|call_id| local_routing_call_ids.contains(call_id))
+            });
+            removed = removed.saturating_add(original.saturating_sub(items.len()));
+        }
         // Responses Lite prepends a fresh portable AdditionalTools declaration
         // on every request. Codex also retains the declarations from previous
         // turns, which can describe tools encrypted for a different model or
@@ -1388,6 +1433,27 @@ mod tests {
         assert!(!parsed.to_string().contains("encrypted_function_args"));
         assert!(!parsed.to_string().contains("rs_opaque"));
         assert!(!parsed.to_string().contains("encrypted_content"));
+    }
+
+    #[test]
+    fn responses_strip_client_local_model_routing_artifacts() {
+        let prepared = prepare_payload(
+            "/responses",
+            Bytes::from_static(
+                br#"{"model":"mai-code-2","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"continue"}]},{"type":"function_call","name":"codex_route_model","arguments":"{\"tier\":\"regular\"}","call_id":"route-1"},{"type":"function_call_output","call_id":"route-1","output":"This main-thread response will use mai-code-2."},{"type":"function_call","name":"exec","arguments":"{\"cmd\":\"pwd\"}","call_id":"exec-1"},{"type":"function_call_output","call_id":"exec-1","output":"/tmp"},{"type":"custom_tool_call","name":"codex_escalate_to_regular_model","call_id":"route-2","input":"{}"},{"type":"custom_tool_call_output","call_id":"route-2","output":"Continuing with the regular model."}]}"#,
+            ),
+            &HeaderMap::new(),
+        )
+        .unwrap();
+        let parsed: Value = serde_json::from_slice(&prepared.body).unwrap();
+        let encoded = parsed.to_string();
+        assert_eq!(prepared.stripped_opaque_reasoning, 4);
+        assert!(!encoded.contains("codex_route_model"));
+        assert!(!encoded.contains("codex_escalate_to_regular_model"));
+        assert!(!encoded.contains("route-1"));
+        assert!(!encoded.contains("route-2"));
+        assert!(encoded.contains("exec-1"));
+        assert!(encoded.contains("continue"));
     }
 
     #[test]
