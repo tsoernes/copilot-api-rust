@@ -1219,7 +1219,7 @@ fn quota(frame: &mut Frame<'_>, area: Rect, view: &View<'_>) {
                     .gauge_style(Style::default().fg(color).bg(Color::Reset))
                     .ratio(clamped / 100.0)
                     .label(Span::styled(
-                        format!("{used}% used"),
+                        format!("{used:.1}% used"),
                         Style::default()
                             .fg(Color::Black)
                             .bg(Color::White)
@@ -2709,7 +2709,7 @@ mod tests {
                 "Used (derived): 400 / Limit: 1,000",
                 "Remaining: 600.25",
                 "reset: 2026-12-01",
-                "40% used",
+                "40.0% used",
                 "── Chat · units · reset:",
                 "Limit: Unlimited",
                 "── Completions · units · reset:",
@@ -2959,7 +2959,7 @@ mod tests {
             "Used (derived): — / Limit: —",
             "Remaining: 12.5",
             "reset: —",
-            "10% used",
+            "10.0% used",
         ] {
             assert!(display.contains(expected), "missing {expected}: {display}");
         }
