@@ -52,6 +52,7 @@ pub struct View<'a> {
 
 const ACCENT: Color = Color::Cyan;
 const MUTED: Color = Color::DarkGray;
+const QUOTA_DEPLETION: Color = Color::Rgb(120, 45, 45);
 
 // Models, endpoints and failures come from outside the terminal. Never pass
 // embedded control sequences or unbounded server strings to a terminal.
@@ -746,32 +747,26 @@ fn quota_period_progress(reset_at: i64, now_seconds: i64) -> Option<QuotaPeriodP
     })
 }
 
-fn quota_period_label(
-    progress: QuotaPeriodProgress,
-    reset_at: i64,
-    estimate: &str,
-    now_seconds: i64,
-) -> String {
-    let elapsed = format!(
+fn quota_period_label(progress: QuotaPeriodProgress) -> String {
+    format!(
         "~{}/{}d elapsed",
         progress.elapsed_days, progress.total_days
-    );
+    )
+}
+
+fn quota_runout_period_ratio(reset_at: i64, estimate: &str, now_seconds: i64) -> Option<f64> {
     let eta_seconds = if estimate == "<1m" {
         Some(60)
     } else {
         parse_runout_eta_seconds(estimate)
     };
-    let Some(eta_seconds) = eta_seconds else {
-        return elapsed;
-    };
+    let eta_seconds = eta_seconds?;
     let runout_at = now_seconds.saturating_add(eta_seconds);
     if runout_at > reset_at {
-        return elapsed;
+        return None;
     }
-    let Some(runout_date) = Local.timestamp_opt(runout_at, 0).single() else {
-        return elapsed;
-    };
-    format!("{elapsed} · est. runout {}", runout_date.format("%b %-d"))
+    let progress = quota_period_progress(reset_at, runout_at)?;
+    Some(progress.ratio)
 }
 
 struct QuotaRefreshForecast {
@@ -1105,7 +1100,8 @@ fn quota(frame: &mut Frame<'_>, area: Rect, view: &View<'_>) {
             let reset_at = window.get("resetAt")?.as_i64()?;
             Some((
                 progress,
-                quota_period_label(progress, reset_at, runout, now_seconds),
+                quota_period_label(progress),
+                quota_runout_period_ratio(reset_at, runout, now_seconds),
             ))
         });
         groups.push((name, lines, unlimited, used, period_label));
@@ -1234,11 +1230,32 @@ fn quota(frame: &mut Frame<'_>, area: Rect, view: &View<'_>) {
         } else {
             frame.render_widget(Paragraph::new("Percentage: —"), usage_area);
         }
-        if let (Some((progress, period_label)), Some(period_area)) = (period_progress, period_area)
+        if let (Some((progress, period_label, runout_ratio)), Some(period_area)) =
+            (period_progress, period_area)
         {
+            let title = if runout_ratio.is_some() {
+                "Quota period · elapsed → projected depletion"
+            } else {
+                "Quota period"
+            };
+            frame.render_widget(panel(title), period_area);
+            let inner_period_area = Rect {
+                x: period_area.x.saturating_add(1),
+                y: period_area.y.saturating_add(1),
+                width: period_area.width.saturating_sub(2),
+                height: 1,
+            };
+            if let Some(runout_ratio) = runout_ratio {
+                frame.render_widget(
+                    Gauge::default()
+                        .style(Style::default().bg(Color::Reset))
+                        .gauge_style(Style::default().fg(QUOTA_DEPLETION).bg(Color::Reset))
+                        .ratio(runout_ratio),
+                    inner_period_area,
+                );
+            }
             frame.render_widget(
                 Gauge::default()
-                    .block(panel("Quota period · estimated"))
                     .style(Style::default().bg(Color::Reset))
                     .gauge_style(Style::default().fg(ACCENT).bg(Color::Reset))
                     .ratio(progress.ratio)
@@ -1249,7 +1266,7 @@ fn quota(frame: &mut Frame<'_>, area: Rect, view: &View<'_>) {
                             .bg(Color::White)
                             .add_modifier(Modifier::BOLD),
                     )),
-                period_area,
+                inner_period_area,
             );
         }
     }
@@ -2772,7 +2789,7 @@ mod tests {
             .unwrap_or_else(|| panic!("usage bar should be boxed: {display}"));
         let period_top = display_lines
             .iter()
-            .position(|line| line.contains("┌ Quota period · estimated"))
+            .position(|line| line.contains("┌ Quota period · elapsed → projected depletion"))
             .expect("period progress bar should be boxed");
         assert_eq!(period_top, usage_bottom + 1, "{display}");
         let progress = quota_period_progress(reset_at, now_seconds).unwrap();
@@ -2782,7 +2799,7 @@ mod tests {
         );
         let period_label_row = display_lines
             .iter()
-            .position(|line| line.contains(&period_label) && line.contains("est. runout"))
+            .position(|line| line.contains(&period_label))
             .expect("period progress label should be rendered");
         assert_eq!(period_label_row, period_top + 1, "{display}");
         assert_high_contrast_label(&terminal, &display, &period_label);
@@ -2790,7 +2807,7 @@ mod tests {
     }
 
     #[test]
-    fn quota_period_label_only_adds_runout_before_refresh() {
+    fn quota_period_label_shows_elapsed_days_only() {
         let reset_at = Utc
             .with_ymd_and_hms(2026, 12, 15, 0, 0, 0)
             .single()
@@ -2802,14 +2819,25 @@ mod tests {
             .unwrap()
             .timestamp();
         let progress = quota_period_progress(reset_at, now).unwrap();
-        assert_eq!(
-            quota_period_label(progress, reset_at, "~2d 3h", now),
-            "~25/30d elapsed · est. runout Dec 12"
-        );
-        assert_eq!(
-            quota_period_label(progress, reset_at, "~7d 0h", now),
-            "~25/30d elapsed"
-        );
+        assert_eq!(quota_period_label(progress), "~25/30d elapsed");
+    }
+
+    #[test]
+    fn quota_runout_ratio_only_marks_depletion_before_refresh() {
+        let reset_at = Utc
+            .with_ymd_and_hms(2026, 12, 15, 0, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp();
+        let now = Utc
+            .with_ymd_and_hms(2026, 12, 10, 0, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp();
+        let ratio = quota_runout_period_ratio(reset_at, "~2d 3h", now).unwrap();
+        // The runout point falls 2d 3h after a 25-day elapsed point in a 30-day period.
+        assert!((ratio - (27.125 / 30.0)).abs() < 0.001);
+        assert_eq!(quota_runout_period_ratio(reset_at, "~7d 0h", now), None);
     }
 
     #[test]
