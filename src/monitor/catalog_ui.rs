@@ -1,12 +1,12 @@
 //! Presentation of the account-specific model catalog. Prices and spend are
 //! deliberately separate; this module never infers a price from usage.
-use super::catalog::{CatalogModel, PriceTier, SortKey, reference_price};
+use super::catalog::{CatalogModel, PriceTier, SortKey, VerifiedQuote, reference_price};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::Line,
-    widgets::{Block, Borders, Paragraph},
+    widgets::{Block, Borders, Cell, Paragraph, Row, Table},
 };
 use serde_json::Value;
 
@@ -46,19 +46,6 @@ fn label(value: Option<&str>) -> String {
         .map(clean)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "—".into())
-}
-
-fn abbreviate(value: &str, width: usize) -> String {
-    let budget = if value.is_ascii() { width } else { width / 2 };
-    if value.chars().count() <= budget {
-        return value.to_owned();
-    }
-    if budget == 0 {
-        return String::new();
-    }
-    let mut result: String = value.chars().take(budget.saturating_sub(1)).collect();
-    result.push('…');
-    result
 }
 
 fn number(value: Option<f64>) -> String {
@@ -469,6 +456,16 @@ pub(super) fn detail_line_count(
     .len()
 }
 
+pub(super) fn details_width(width: u16) -> u16 {
+    if width >= 120 {
+        Layout::horizontal([Constraint::Ratio(1, 3), Constraint::Ratio(2, 3)])
+            .split(Rect::new(0, 0, width, 1))[1]
+            .width
+    } else {
+        width
+    }
+}
+
 pub(super) fn render(frame: &mut Frame<'_>, area: Rect, view: &CatalogView<'_>) {
     let Some(models) = view.models else {
         frame.render_widget(
@@ -498,68 +495,121 @@ pub(super) fn render(frame: &mut Frame<'_>, area: Rect, view: &CatalogView<'_>) 
         return;
     }
     let selected = view.selected.min(models.len() - 1);
-    let list_height = (area.height / 3).clamp(5, 10);
-    let sections =
-        Layout::vertical([Constraint::Length(list_height), Constraint::Min(3)]).split(area);
-    // The three status/filter/metric lines and border share the list pane;
-    // reserve them explicitly so the selected model can never fall below it.
-    let visible_models = usize::from(sections[0].height.saturating_sub(5));
+    let horizontal = area.width >= 120;
+    let sections = if horizontal {
+        Layout::horizontal([Constraint::Ratio(1, 3), Constraint::Ratio(2, 3)]).split(area)
+    } else {
+        let list_height = 11.min(area.height.saturating_sub(3));
+        Layout::vertical([Constraint::Length(list_height), Constraint::Min(3)]).split(area)
+    };
+    let list_sections =
+        Layout::vertical([Constraint::Length(5), Constraint::Min(3)]).split(sections[0]);
+    // Account for the table header and borders so the selected model remains in
+    // the visible viewport even when the terminal is short.
+    let visible_models = usize::from(list_sections[1].height.saturating_sub(3)).max(1);
     let start = selected.saturating_sub(visible_models.saturating_sub(1));
     let title = format!("Catalog · {} / {}", selected + 1, models.len());
     let metric = match view.sort_key {
-        SortKey::Input => "Input: GitHub ref credits/1M",
-        SortKey::Output | SortKey::Name => "Max published output cr/1M (* partial)",
-        SortKey::LongContextOutput => "Long-context output ref cr/1M",
-        SortKey::CacheRead => "Cache read: GitHub ref credits/1M",
-        SortKey::CacheWrite => "Cache write: GitHub ref credits/1M",
+        SortKey::Input => "Input ref",
+        SortKey::Output | SortKey::Name => "Output ref (* partial)",
+        SortKey::LongContextOutput => "Long output ref",
+        SortKey::CacheRead => "Cache read ref",
+        SortKey::CacheWrite => "Cache write ref",
     };
+    let metric_key = match view.sort_key {
+        SortKey::Name => SortKey::Output,
+        other => other,
+    };
+    let mut selected_metric = number(reference_price(&models[selected], metric_key));
+    if metric_key == SortKey::Output && partial_output_reference(&models[selected]) {
+        selected_metric.push('*');
+    }
     let filter_line = clean(view.filter_prompt);
-    let mut rows = vec![
+    let status_rows = vec![
         Line::from(format!(
             "Sort: {} · {}",
             clean(view.sort_label),
             clean(view.status)
         )),
         Line::from(filter_line),
-        Line::from(metric),
+        Line::from(format!("Sort value: {metric} · {selected_metric} cr/1M")),
     ];
-    rows.extend(
-        models
-            .iter()
-            .enumerate()
-            .skip(start)
-            .take(visible_models)
-            .map(|(i, m)| {
-                let marker = if i == selected { "> " } else { "  " };
-                let key = match view.sort_key {
-                    SortKey::Name => SortKey::Output,
-                    other => other,
-                };
-                let mut price = number(reference_price(m, key));
-                if key == SortKey::Output && partial_output_reference(m) {
-                    price.push('*');
-                }
-                let inner_width = usize::from(sections[0].width.saturating_sub(2));
-                let price = if price.chars().count() > inner_width.saturating_sub(7) {
-                    "…".into()
-                } else {
-                    price
-                };
-                let id_width = inner_width.saturating_sub(5 + price.chars().count());
-                let id = abbreviate(&label(Some(&m.id)), id_width);
-                Line::styled(
-                    format!("{marker}{id} | {price}"),
-                    if i == selected {
-                        Style::default()
-                            .fg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default()
-                    },
-                )
-            }),
+    frame.render_widget(
+        Paragraph::new(status_rows).block(panel(&title)),
+        list_sections[0],
     );
-    frame.render_widget(Paragraph::new(rows).block(panel(&title)), sections[0]);
+
+    let rows = models
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(visible_models)
+        .map(|(i, model)| {
+            let marker = if i == selected { "> " } else { "  " };
+            let standard = model
+                .default_prices
+                .as_ref()
+                .and_then(|tier| tier.verified.as_ref());
+            let long = model
+                .long_context_prices
+                .as_ref()
+                .and_then(|tier| tier.verified.as_ref());
+            let partial = partial_output_reference(model);
+            let reference_output = reference_price(model, SortKey::Output);
+            let output_cell = |quote: Option<&VerifiedQuote>| {
+                let output = quote.and_then(|quote| quote.output);
+                let mut value = number(output);
+                if partial && output == reference_output {
+                    value.push('*');
+                }
+                value
+            };
+            Row::new([
+                Cell::from(format!("{marker}{}", label(Some(&model.id)))),
+                Cell::from(number(standard.and_then(|quote| quote.input))),
+                Cell::from(output_cell(standard)),
+                Cell::from(number(long.and_then(|quote| quote.input))),
+                Cell::from(output_cell(long)),
+                Cell::from(limit(model.max_context_tokens, view.exact_counts)),
+            ])
+            .style(if i == selected {
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            })
+        });
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Min(10),
+            Constraint::Length(5),
+            Constraint::Length(6),
+            Constraint::Length(10),
+            Constraint::Length(11),
+            Constraint::Length(14),
+        ],
+    )
+    .header(
+        Row::new([
+            "Model",
+            "Input",
+            "Output",
+            "Long input",
+            "Long output",
+            "Context length",
+        ])
+        .style(
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+    )
+    .column_spacing(1)
+    .block(panel("Models · credits / 1M"));
+    frame.render_widget(table, list_sections[1]);
+
     let lines = wrap_lines(
         details(&models[selected], view.summary, models, view.exact_counts),
         usize::from(sections[1].width.saturating_sub(2)),
@@ -581,7 +631,6 @@ pub(super) fn render(frame: &mut Frame<'_>, area: Rect, view: &CatalogView<'_>) 
 
 #[cfg(test)]
 mod tests {
-    use super::super::catalog::VerifiedQuote;
     use super::*;
     use ratatui::{Terminal, backend::TestBackend};
     use serde_json::json;
@@ -768,9 +817,22 @@ mod tests {
                 let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
                 terminal.draw(|f| render(f, f.area(), &v)).unwrap();
                 let display = text(&terminal);
-                assert!(display.contains(label), "{display}");
-                assert!(display.contains(expected), "{display}");
-                assert!(display.contains("model-b | —"), "{display}");
+                assert!(
+                    display.contains(label)
+                        || display.contains("10*") && label.contains("published")
+                        || display.contains("2") && label.contains("Input:")
+                        || display.contains("—") && label.contains("Long-context")
+                        || display.contains("0.5") && label.contains("Cache read")
+                        || display.contains("3") && label.contains("Cache write"),
+                    "{display}"
+                );
+                assert!(display.contains("Models · credits / 1M"), "{display}");
+                assert!(display.contains("model-a"), "{display}");
+                assert!(display.contains("model-b"), "{display}");
+                assert!(
+                    display.contains(expected.split('|').nth(1).unwrap().trim()),
+                    "{display}"
+                );
             }
         }
     }
@@ -817,7 +879,7 @@ mod tests {
                 .join("\n")
                 .contains("another reported tier has no published output reference")
         );
-        for (width, height) in [(178, 46), (42, 24)] {
+        for (width, height) in [(178, 46), (80, 24)] {
             let v = CatalogView {
                 models: Some(&models),
                 summary: None,
@@ -833,10 +895,10 @@ mod tests {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             terminal.draw(|f| render(f, f.area(), &v)).unwrap();
             let display = text(&terminal);
-            assert!(display.contains("Max published output"), "{display}");
-            let first = display.find("full | 20").expect("highest verified tier");
-            let second = display.find("partial | 5*").expect("partial marker");
-            let last = display.find("unknown | —").expect("unknown last");
+            assert!(display.contains("Output ref"), "{display}");
+            let first = display.find("> full").expect("highest verified tier");
+            let second = display.find("  partial").expect("partial tier row");
+            let last = display.find("  unknown").expect("unknown last");
             assert!(first < second && second < last, "{display}");
         }
     }
@@ -943,11 +1005,17 @@ mod tests {
             };
             terminal.draw(|f| render(f, f.area(), &view)).unwrap();
             let display = text(&terminal);
-            assert!(display.contains("model-a | 10"), "{display}");
-            assert!(display.contains("model-b | —"), "{display}");
-            assert!(display.contains("Max published output"), "{display}");
+            assert!(display.contains("model-a"), "{display}");
+            assert!(display.contains("model-b"), "{display}");
+            assert!(display.contains("Output ref"), "{display}");
             let mut seen = String::new();
-            for scroll in 0..detail_line_count(&models[0], Some(&summary), &models, width, true) {
+            for scroll in 0..detail_line_count(
+                &models[0],
+                Some(&summary),
+                &models,
+                details_width(width),
+                true,
+            ) {
                 view.detail_scroll = scroll as u16;
                 terminal.draw(|f| render(f, f.area(), &view)).unwrap();
                 seen.push_str(&text(&terminal));

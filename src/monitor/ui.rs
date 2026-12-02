@@ -256,6 +256,7 @@ fn rate_lines(rates: Option<&Value>, width: usize, exact: bool) -> Vec<String> {
     };
     let mut lines = Vec::new();
     for (id, default_label) in [
+        ("all", "All"),
         ("minute", "1m"),
         ("hour", "1h"),
         ("day", "24h"),
@@ -302,6 +303,7 @@ fn rate_table_rows(rates: Option<&Value>, exact: bool) -> Option<Vec<[String; 4]
         .and_then(Value::as_array)?;
     Some(
         [
+            ("all", "All"),
             ("minute", "1m"),
             ("hour", "1h"),
             ("day", "24h"),
@@ -316,14 +318,18 @@ fn rate_table_rows(rates: Option<&Value>, exact: bool) -> Option<Vec<[String; 4]
             else {
                 return [default_label.to_owned(), "—".into(), "—".into(), "—".into()];
             };
-            let period = match window.get("duration_seconds").and_then(Value::as_u64) {
-                Some(60) => "1m".to_owned(),
-                Some(3600) => "1h".to_owned(),
-                Some(86400) => "24h".to_owned(),
-                Some(604800) => "7d".to_owned(),
-                Some(2592000) => "30d".to_owned(),
-                Some(seconds) => format!("{seconds}s"),
-                None => default_label.to_owned(),
+            let period = if id == "all" {
+                "All".to_owned()
+            } else {
+                match window.get("duration_seconds").and_then(Value::as_u64) {
+                    Some(60) => "1m".to_owned(),
+                    Some(3600) => "1h".to_owned(),
+                    Some(86400) => "24h".to_owned(),
+                    Some(604800) => "7d".to_owned(),
+                    Some(2592000) => "30d".to_owned(),
+                    Some(seconds) => format!("{seconds}s"),
+                    None => default_label.to_owned(),
+                }
             };
             let totals = window.get("totals").unwrap_or(&Value::Null);
             [
@@ -2532,22 +2538,26 @@ mod tests {
             let rows = rate_table_rows(Some(&rates), false).unwrap();
             assert_eq!(
                 rows[0],
-                ["1m".to_owned(), "11".into(), "111".into(), "—".into()]
+                ["All".to_owned(), "—".into(), "—".into(), "—".into()]
             );
             assert_eq!(
                 rows[1],
-                ["1h".to_owned(), "22".into(), "222".into(), "—".into()]
+                ["1m".to_owned(), "11".into(), "111".into(), "—".into()]
             );
             assert_eq!(
                 rows[2],
-                ["24h".to_owned(), "—".into(), "—".into(), "—".into()]
+                ["1h".to_owned(), "22".into(), "222".into(), "—".into()]
             );
             assert_eq!(
                 rows[3],
-                ["7d".to_owned(), "—".into(), "—".into(), "—".into()]
+                ["24h".to_owned(), "—".into(), "—".into(), "—".into()]
             );
             assert_eq!(
                 rows[4],
+                ["7d".to_owned(), "—".into(), "—".into(), "—".into()]
+            );
+            assert_eq!(
+                rows[5],
                 ["30d".to_owned(), "—".into(), "—".into(), "—".into()]
             );
         }
@@ -2582,6 +2592,7 @@ mod tests {
                     }
                     let rows = rate_table_rows(Some(&rates), false).unwrap();
                     for (index, expected) in [
+                        ["All", "—", "—", "—"],
                         ["1m", "1", "10", "USD 0.0100"],
                         ["1h", "2", "20", "USD 0.0200"],
                         ["24h", "3", "30", "USD 0.0300"],

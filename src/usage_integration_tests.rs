@@ -311,8 +311,11 @@ async fn real_http_client_closing_after_terminal_preserves_outcome_details_and_s
     assert_eq!(sessions["total"], 1);
     assert_eq!(sessions["items"][0]["request_count"], 2);
     let rates = usage.rates(Some("fake-codex-session")).unwrap();
+    assert_eq!(rates["windows"][0]["id"], "all");
     assert_eq!(rates["windows"][0]["totals"]["request_count"], 2);
     assert_eq!(rates["windows"][0]["totals"]["total_tokens"], 30);
+    assert_eq!(rates["windows"][1]["totals"]["request_count"], 2);
+    assert_eq!(rates["windows"][1]["totals"]["total_tokens"], 30);
     let no_key = client
         .get(format!(
             "http://{addr}/token-usage/rates?session_id=fake-codex-session"
@@ -365,9 +368,12 @@ async fn rolling_rate_endpoint_requires_key_and_filters_sessions() {
     let data: serde_json::Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
     assert_eq!(data["session_id"], "one");
+    assert_eq!(data["windows"][0]["id"], "all");
     assert_eq!(data["windows"][0]["totals"]["request_count"], 1);
     assert_eq!(data["windows"][0]["totals"]["total_tokens"], 10);
-    for (index, label, seconds) in [(3, "week", 604800), (4, "month", 2592000)] {
+    assert_eq!(data["windows"][1]["totals"]["request_count"], 1);
+    assert_eq!(data["windows"][1]["totals"]["total_tokens"], 10);
+    for (index, label, seconds) in [(4, "week", 604800), (5, "month", 2592000)] {
         assert_eq!(data["windows"][index]["id"], label);
         assert_eq!(data["windows"][index]["duration_seconds"], seconds);
         assert_eq!(data["windows"][index]["totals"]["request_count"], 1);
@@ -380,6 +386,7 @@ async fn rolling_rate_endpoint_requires_key_and_filters_sessions() {
     let data: serde_json::Value =
         serde_json::from_slice(&to_bytes(global.into_body(), 4096).await.unwrap()).unwrap();
     assert_eq!(data["session_id"], serde_json::Value::Null);
+    assert_eq!(data["windows"][0]["id"], "all");
     assert_eq!(data["windows"][0]["totals"]["request_count"], 2);
     assert_eq!(data["windows"][0]["totals"]["total_tokens"], 30);
     assert_eq!(data["windows"][3]["totals"]["request_count"], 2);

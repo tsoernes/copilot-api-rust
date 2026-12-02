@@ -806,7 +806,13 @@ impl UsageStore {
             "SELECT {} FROM rust_usage_events WHERE created_at_ms>=? AND created_at_ms<=? AND (? IS NULL OR session_id=?)",
             totals_sql()
         );
-        let mut windows = Vec::with_capacity(5);
+        let mut windows = Vec::with_capacity(6);
+        let all_time = tx.query_row(
+            &sql,
+            params![i64::MIN, as_of_ms, session_id, session_id],
+            |row| totals_from_row(row, 0),
+        )?;
+        windows.push(json!({"id":"all","duration_seconds":null,"totals":all_time}));
         for (id, seconds) in [
             ("minute", 60_i64),
             ("hour", 3_600),
@@ -1250,23 +1256,25 @@ mod tests {
         let all = store.rates_at(None, now)?;
         assert_eq!(all["as_of_ms"], now);
         assert_eq!(all["session_id"], Value::Null);
-        assert_eq!(all["windows"][0]["id"], "minute");
-        assert_eq!(all["windows"][0]["duration_seconds"], 60);
-        assert_eq!(all["windows"][0]["totals"]["request_count"], 2);
-        assert_eq!(all["windows"][0]["totals"]["total_tokens"], 34);
+        assert_eq!(all["windows"][0]["id"], "all");
+        assert_eq!(all["windows"][0]["totals"]["request_count"], 6);
+        assert_eq!(all["windows"][1]["id"], "minute");
+        assert_eq!(all["windows"][1]["duration_seconds"], 60);
+        assert_eq!(all["windows"][1]["totals"]["request_count"], 2);
+        assert_eq!(all["windows"][1]["totals"]["total_tokens"], 34);
         assert_eq!(
-            all["windows"][0]["totals"]["costs"][0]["total_cost_nanos"],
+            all["windows"][1]["totals"]["costs"][0]["total_cost_nanos"],
             1
         );
-        assert_eq!(all["windows"][1]["totals"]["request_count"], 4);
-        assert_eq!(all["windows"][2]["totals"]["request_count"], 5);
+        assert_eq!(all["windows"][2]["totals"]["request_count"], 4);
+        assert_eq!(all["windows"][3]["totals"]["request_count"], 5);
         let session = store.rates_at(Some("one"), now)?;
         assert_eq!(session["session_id"], "one");
-        assert_eq!(session["windows"][2]["totals"]["request_count"], 3);
-        assert_eq!(session["windows"][2]["totals"]["total_tokens"], 86);
+        assert_eq!(session["windows"][3]["totals"]["request_count"], 3);
+        assert_eq!(session["windows"][3]["totals"]["total_tokens"], 86);
         let unpriced = store.rates_at(Some("two"), now)?;
-        assert_eq!(unpriced["windows"][1]["totals"]["request_count"], 2);
-        assert_eq!(unpriced["windows"][1]["totals"]["costs"], json!([]));
+        assert_eq!(unpriced["windows"][2]["totals"]["request_count"], 2);
+        assert_eq!(unpriced["windows"][2]["totals"]["costs"], json!([]));
         assert_eq!(
             store.rates_at(Some("not-found"), now)?["windows"][0]["totals"]["request_count"],
             0
@@ -1303,13 +1311,13 @@ mod tests {
         }
 
         let all = store.rates_at(None, now)?;
-        let week = &all["windows"][3];
+        let week = &all["windows"][4];
         assert_eq!(week["id"], "week");
         assert_eq!(week["duration_seconds"], 7 * 86_400);
         assert_eq!(week["totals"]["request_count"], 1);
         assert_eq!(week["totals"]["total_tokens"], 12);
         assert_eq!(week["totals"]["costs"][0]["total_cost_nanos"], 1);
-        let month = &all["windows"][4];
+        let month = &all["windows"][5];
         assert_eq!(month["id"], "month");
         assert_eq!(month["duration_seconds"], 30 * 86_400);
         assert_eq!(month["totals"]["request_count"], 3);
@@ -1317,13 +1325,13 @@ mod tests {
         assert_eq!(month["totals"]["costs"][0]["total_cost_nanos"], 1);
 
         let one = store.rates_at(Some("one"), now)?;
-        assert_eq!(one["windows"][3]["totals"]["request_count"], 1);
         assert_eq!(one["windows"][4]["totals"]["request_count"], 1);
+        assert_eq!(one["windows"][5]["totals"]["request_count"], 1);
         let two = store.rates_at(Some("two"), now)?;
-        assert_eq!(two["windows"][3]["totals"]["request_count"], 0);
-        assert_eq!(two["windows"][4]["totals"]["request_count"], 2);
-        assert_eq!(two["windows"][4]["totals"]["total_tokens"], 54);
-        assert_eq!(two["windows"][4]["totals"]["costs"], json!([]));
+        assert_eq!(two["windows"][4]["totals"]["request_count"], 0);
+        assert_eq!(two["windows"][5]["totals"]["request_count"], 2);
+        assert_eq!(two["windows"][5]["totals"]["total_tokens"], 54);
+        assert_eq!(two["windows"][5]["totals"]["costs"], json!([]));
         Ok(())
     }
 
