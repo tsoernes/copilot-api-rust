@@ -39,6 +39,7 @@
 - The model catalog sorting options should include long-context pricing. (User, 2026-11-21.)
 - Add GitHub Copilot Fusion API support. (User, 2026-11-23.)
 - Automatically refresh Codex's model catalog on API startup, and provide a CLI command and terminal-monitor action for manual refresh. Build from the models served by the local gateway; preserve exact IDs, include text models even if `/responses` is absent from advertised endpoints, sort GPT models first by descending numeric version, and do not send inference requests. Store the profile under `~/.codex/model-catalogs/copilot-api/`. (User request, 2026-11-25; catalog ordering/filter preferences previously clarified 2026-11-06.)
+- Provide Codex integration both automatically and through an explicit `setup-codex` command. On first/ongoing launch, when Codex config is present, edit it using a TOML parser to install/update a `copilot_api` provider and a `codex --profile copilot-api` profile, without activating it automatically. The named provider must coexist with the user's previous provider, and the profile must retain a selected `model_provider` for easy use. `setup-codex --activate` may set the top-level provider. Back up existing files before atomic replacement, refresh Codex's model catalog at startup, and preserve unrelated TOML. (User, 2026-12-02.)
 - One-time rollout instruction: trigger the Codex catalog refresh after implementation, then restart the API service. (User, 2026-11-25.)
 
 ## Open questions

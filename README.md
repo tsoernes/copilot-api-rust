@@ -66,6 +66,7 @@ release ZIP below.
 - Local usage monitoring through both an HTTP viewer and a terminal dashboard. The monitor includes request, token, model, session, quota, and catalog views; reported usage is stored locally in SQLite and cost figures are estimates, not bills. The quota view estimates time to zero after observing a recent drop in GitHub-reported remaining balance; resets or usage changes can shift the estimate.
 - A model catalog fetched from Copilot’s `/models` endpoint, with name filtering, price sorting, and separately identified GitHub reference prices.
 - Automatic Codex catalog refresh at API startup, plus a CLI command (`update-codex-models`) and monitor action (`c`) for manual refresh. It builds and validates Codex's model catalog from models the local gateway currently serves, preserves exact IDs, disambiguates repeated display names with the model ID, sorts GPT models first by descending version, excludes embeddings and non-text outputs, and makes no inference requests. `--activate` updates Codex's `model_catalog_json` setting when needed.
+- Automatic Codex provider setup when `$CODEX_HOME/config.toml` already exists. Startup updates the `copilot_api` provider and `copilot-api.config.toml` profile with TOML-aware, backed-up edits, without changing the selected provider. `setup-codex` provides explicit setup and `--activate` makes the provider the top-level default; otherwise launch with `codex --profile copilot-api`.
 - Experimental Fusion pass-through under `/experimental/fusion/*` for the model catalog, task list/create/detail/events, and environment detail/connect routes. Task creation is an explicit POST and requires `COPILOT_API_KEY`; this undocumented API has unverified task-route authentication and no verified Standard/High/Max effort mapping.
 
 This is the basic Copilot-focused subset currently implemented; it does not provide the original project's complete feature set.
@@ -140,6 +141,14 @@ to refresh the local Codex catalog from `/models`. Add `--activate` if Codex's
 In the monitor, press `c` to refresh and activate it. The refresh validates the
 catalog with the installed Codex CLI and does not send prompts; restart an
 already-running Codex session to load its new picker list.
+
+Run `./target/release/copilot-api-rust setup-codex` to add or update Codex's
+`copilot_api` provider and the `copilot-api` profile. Use
+`codex --profile copilot-api` to select it for one session, or add `--activate`
+to make it Codex's top-level provider. API startup performs the same setup
+automatically when an existing Codex `config.toml` is detected, but never
+activates the provider implicitly. Existing files are parsed as TOML and backed
+up under the private model-catalog directory before they are replaced.
 
 ## Why Rust, and memory use
 

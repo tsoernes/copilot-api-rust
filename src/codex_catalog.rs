@@ -18,9 +18,12 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
+use toml_edit::{DocumentMut, table, value};
 
 const BASE_INSTRUCTIONS: &str = "You are Codex, an AI coding assistant. Help the user complete authorized tasks, use available tools as appropriate, and follow applicable instructions and permission boundaries. Do not claim actions or checks that were not performed.";
 const CATALOG_PROFILE: &str = "copilot-api";
+const CODEX_PROVIDER: &str = "copilot_api";
+const CODEX_PROFILE: &str = "copilot-api";
 const CODEX_TIMEOUT: Duration = Duration::from_secs(60);
 const CODEX_OUTPUT_LIMIT: usize = 32 * 1024 * 1024;
 
@@ -31,6 +34,197 @@ pub struct RefreshSummary {
     pub excluded_count: usize,
     pub active: bool,
     pub config_updated: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct SetupSummary {
+    pub config_path: PathBuf,
+    pub profile_path: PathBuf,
+    pub config_updated: bool,
+    pub profile_updated: bool,
+    pub active: bool,
+}
+
+/// Configure Codex when explicitly requested.
+pub fn setup_codex(
+    endpoint: &str,
+    api_key: Option<&str>,
+    responses_websockets: bool,
+    activate: bool,
+) -> Result<SetupSummary> {
+    setup_codex_in_home(
+        &codex_home()?,
+        endpoint,
+        api_key,
+        responses_websockets,
+        activate,
+        false,
+    )
+}
+
+/// Configure Codex automatically only when its base config already exists.
+pub fn setup_codex_if_present(
+    endpoint: &str,
+    api_key: Option<&str>,
+    responses_websockets: bool,
+) -> Result<Option<SetupSummary>> {
+    let home = codex_home()?;
+    if !home.join("config.toml").exists() {
+        return Ok(None);
+    }
+    setup_codex_in_home(&home, endpoint, api_key, responses_websockets, false, true).map(Some)
+}
+
+fn setup_codex_in_home(
+    home: &Path,
+    endpoint: &str,
+    api_key: Option<&str>,
+    responses_websockets: bool,
+    activate: bool,
+    require_existing_config: bool,
+) -> Result<SetupSummary> {
+    if endpoint.trim().is_empty() {
+        bail!("Codex setup requires a non-empty gateway endpoint");
+    }
+    let config = home.join("config.toml");
+    let profile = home.join(format!("{CODEX_PROFILE}.config.toml"));
+    if require_existing_config && !config.exists() {
+        bail!("Codex config.toml disappeared during setup");
+    }
+
+    let config_before = read_optional_string(&config)?;
+    let profile_before = read_optional_string(&profile)?;
+    let config_after = config_with_codex_integration(
+        config_before.as_deref().unwrap_or_default(),
+        endpoint,
+        api_key.is_some(),
+        responses_websockets,
+        activate,
+    )?;
+    let profile_after = config_with_codex_profile(profile_before.as_deref().unwrap_or_default())?;
+    let active = setting_provider(&config_after)?.as_deref() == Some(CODEX_PROVIDER);
+    let revision = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("system clock predates Unix epoch")?
+        .as_nanos();
+    let backups = home
+        .join("model-catalogs")
+        .join(CATALOG_PROFILE)
+        .join("setup-backups")
+        .join(format!("{revision}-{}", std::process::id()));
+
+    let config_updated =
+        install_setup_document(&config, config_before.as_deref(), &config_after, &backups)?;
+    let profile_updated = install_setup_document(
+        &profile,
+        profile_before.as_deref(),
+        &profile_after,
+        &backups,
+    )?;
+    Ok(SetupSummary {
+        config_path: config,
+        profile_path: profile,
+        config_updated,
+        profile_updated,
+        active,
+    })
+}
+
+fn install_setup_document(
+    path: &Path,
+    before: Option<&str>,
+    after: &str,
+    backup_dir: &Path,
+) -> Result<bool> {
+    if before == Some(after) {
+        return Ok(false);
+    }
+    reject_symlink_if_present(path)?;
+    if read_optional_string(path)?.as_deref() != before {
+        bail!("Codex config changed during setup; no new configuration was written");
+    }
+    if let Some(before) = before {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("Codex config path has no filename")?;
+        atomic_write(&backup_dir.join(name), before.as_bytes(), 0o600)?;
+    }
+    atomic_write(path, after.as_bytes(), existing_file_mode(path))?;
+    Ok(true)
+}
+
+fn parse_toml(config: &str) -> Result<DocumentMut> {
+    config
+        .parse()
+        .context("Codex config is not valid TOML; refusing to edit it")
+}
+
+fn config_with_codex_integration(
+    config: &str,
+    endpoint: &str,
+    has_api_key: bool,
+    responses_websockets: bool,
+    activate: bool,
+) -> Result<String> {
+    let mut document = parse_toml(config)?;
+    let providers = document["model_providers"]
+        .or_insert(table())
+        .as_table_like_mut()
+        .context("[model_providers] must be a TOML table")?;
+    let provider = providers
+        .entry(CODEX_PROVIDER)
+        .or_insert(table())
+        .as_table_like_mut()
+        .with_context(|| {
+            format!(
+                "[model_providers.{CODEX_PROVIDER}] must be a TOML table; move or rename the existing value first"
+            )
+        })?;
+    provider.insert("name", value("GitHub Copilot API (Rust)"));
+    provider.insert("base_url", value(endpoint.trim_end_matches('/')));
+    provider.insert(
+        "model_catalog_url",
+        value(format!("{}/models", endpoint.trim_end_matches('/'))),
+    );
+    provider.insert("wire_api", value("responses"));
+    provider.insert("requires_openai_auth", value(false));
+    provider.insert("supports_websockets", value(responses_websockets));
+    provider.insert("request_max_retries", value(3));
+    provider.insert("stream_max_retries", value(3));
+    provider.insert("stream_idle_timeout_ms", value(300_000));
+    if has_api_key {
+        provider.insert("env_key", value("COPILOT_API_KEY"));
+    } else {
+        provider.remove("env_key");
+    }
+    if activate {
+        document["model_provider"] = value(CODEX_PROVIDER);
+    }
+    let rendered = document.to_string().replace(
+        "# To use Copilot API for every Codex session, uncomment this line:\n# model_provider = \"copilot_api\"\n",
+        "",
+    );
+    if activate {
+        Ok(rendered)
+    } else {
+        Ok(format!(
+            "# To use Copilot API for every Codex session, uncomment this line:\n# model_provider = \"copilot_api\"\n{rendered}"
+        ))
+    }
+}
+
+fn config_with_codex_profile(config: &str) -> Result<String> {
+    let mut document = parse_toml(config)?;
+    document["model_provider"] = value(CODEX_PROVIDER);
+    let rendered = document.to_string();
+    if rendered.contains("# Select with: codex --profile copilot-api") {
+        Ok(rendered)
+    } else {
+        Ok(format!(
+            "# Select with: codex --profile copilot-api\n{rendered}"
+        ))
+    }
 }
 
 /// Fetch `/models` from the local gateway and refresh the Codex catalogue.
@@ -669,70 +863,31 @@ fn validate_codex_catalog(catalog: &Value, validated: &Value) -> Result<()> {
 }
 
 fn setting_catalog_path(config: &str) -> Result<Option<PathBuf>> {
-    let boundary = config
-        .lines()
-        .position(|line| line.trim_start().starts_with('['))
-        .unwrap_or_else(|| config.lines().count());
-    let settings = config
-        .lines()
-        .take(boundary)
-        .filter_map(|line| top_level_setting(line, "model_catalog_json"))
-        .collect::<Vec<_>>();
-    if settings.len() > 1 {
-        bail!("multiple top-level model_catalog_json settings in Codex config");
-    }
-    settings
-        .first()
-        .map(|value| parse_toml_string(value).map(PathBuf::from))
-        .transpose()
+    let document = parse_toml(config)?;
+    let Some(item) = document.get("model_catalog_json") else {
+        return Ok(None);
+    };
+    item.as_str()
+        .map(PathBuf::from)
+        .map(Some)
+        .context("model_catalog_json must be a quoted TOML string")
+}
+
+fn setting_provider(config: &str) -> Result<Option<String>> {
+    let document = parse_toml(config)?;
+    let Some(item) = document.get("model_provider") else {
+        return Ok(None);
+    };
+    item.as_str()
+        .map(str::to_owned)
+        .map(Some)
+        .context("model_provider must be a quoted TOML string")
 }
 
 fn config_with_catalog(config: &str, path: &str) -> Result<String> {
-    let encoded = json_string(path)?;
-    let setting = format!("model_catalog_json = {encoded}");
-    let mut lines: Vec<String> = config.lines().map(str::to_owned).collect();
-    let boundary = lines
-        .iter()
-        .position(|line| line.trim_start().starts_with('['))
-        .unwrap_or(lines.len());
-    let existing: Vec<usize> = lines
-        .iter()
-        .take(boundary)
-        .enumerate()
-        .filter_map(|(index, line)| top_level_setting(line, "model_catalog_json").map(|_| index))
-        .collect();
-    if existing.len() > 1 {
-        bail!("multiple top-level model_catalog_json settings in Codex config");
-    }
-    if let Some(index) = existing.first() {
-        lines[*index] = setting;
-    } else {
-        lines.insert(0, setting);
-    }
-    Ok(format!("{}\n", lines.join("\n")))
-}
-
-fn top_level_setting<'a>(line: &'a str, key: &str) -> Option<&'a str> {
-    let line = line.trim_start();
-    if line.starts_with('#') {
-        return None;
-    }
-    let (name, value) = line.split_once('=')?;
-    (name.trim() == key).then_some(value.trim())
-}
-
-fn parse_toml_string(value: &str) -> Result<String> {
-    if value.starts_with('"') {
-        return serde_json::from_str(value)
-            .context("invalid model_catalog_json string in Codex config");
-    }
-    if let Some(value) = value
-        .strip_prefix('\'')
-        .and_then(|text| text.strip_suffix('\''))
-    {
-        return Ok(value.to_owned());
-    }
-    bail!("model_catalog_json must be a quoted string")
+    let mut document = parse_toml(config)?;
+    document["model_catalog_json"] = value(path);
+    Ok(document.to_string())
 }
 
 fn json_string(value: &str) -> Result<String> {
@@ -1011,7 +1166,7 @@ mod tests {
     fn config_update_adds_only_when_requested_and_rejects_duplicate_top_level() {
         let input = "model = \"gpt-6-luna\"\n[model_providers.github]\nmodel_catalog_json = \"not-top-level\"\n";
         let output = config_with_catalog(input, "/codex/current.json").unwrap();
-        assert!(output.starts_with("model_catalog_json = \"/codex/current.json\"\n"));
+        assert!(output.contains("model_catalog_json = \"/codex/current.json\"\n"));
         assert!(
             output.contains("[model_providers.github]\nmodel_catalog_json = \"not-top-level\"")
         );
@@ -1019,6 +1174,131 @@ mod tests {
             config_with_catalog(
                 "model_catalog_json=\"a\"\nmodel_catalog_json=\"b\"\n",
                 "/new"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn setup_preserves_unrelated_toml_and_creates_profile() {
+        let input = "model = \"other\"\nmodel_provider = \"github\"\n[model_providers.github]\nname = \"GitHub\"\n";
+        let output =
+            config_with_codex_integration(input, "http://127.0.0.1:4141/", true, true, false)
+                .unwrap();
+        let document = output.parse::<DocumentMut>().unwrap();
+        assert_eq!(document["model"].as_str(), Some("other"));
+        assert_eq!(document["model_provider"].as_str(), Some("github"));
+        assert_eq!(
+            document["model_providers"][CODEX_PROVIDER]["base_url"].as_str(),
+            Some("http://127.0.0.1:4141")
+        );
+        assert_eq!(
+            document["model_providers"][CODEX_PROVIDER]["env_key"].as_str(),
+            Some("COPILOT_API_KEY")
+        );
+        let profile_rendered = config_with_codex_profile("model = \"mai-code-2\"\n").unwrap();
+        let profile = profile_rendered.parse::<DocumentMut>().unwrap();
+        assert_eq!(profile["model_provider"].as_str(), Some(CODEX_PROVIDER));
+        assert_eq!(profile["model"].as_str(), Some("mai-code-2"));
+        assert!(output.contains("# model_provider = \"copilot_api\""));
+        assert!(profile_rendered.contains("# Select with: codex --profile copilot-api"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setup_writes_private_backups_and_profile_idempotently() {
+        let root = std::env::temp_dir().join(format!(
+            "copilot-api-rust-codex-setup-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let config = root.join("config.toml");
+        let original = "model = \"mai-code-2\"\nmodel_provider = \"github\"\n";
+        fs::write(&config, original).unwrap();
+
+        let first = setup_codex_in_home(
+            &root,
+            "http://127.0.0.1:4141",
+            Some("secret-test-value"),
+            true,
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(first.config_updated);
+        assert!(first.profile_updated);
+        assert!(!first.active);
+        let profile = root.join(format!("{CODEX_PROFILE}.config.toml"));
+        assert!(profile.exists());
+        assert_eq!(
+            fs::metadata(&profile).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let backups = root
+            .join("model-catalogs")
+            .join(CATALOG_PROFILE)
+            .join("setup-backups");
+        assert!(fs::read_dir(backups).unwrap().any(|entry| {
+            fs::read_to_string(entry.unwrap().path().join("config.toml"))
+                .ok()
+                .as_deref()
+                == Some(original)
+        }));
+
+        let second = setup_codex_in_home(
+            &root,
+            "http://127.0.0.1:4141",
+            Some("secret-test-value"),
+            true,
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(!second.config_updated);
+        assert!(!second.profile_updated);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn setup_activation_and_validation_work() {
+        let output = config_with_codex_integration(
+            "[model_providers.copilot_api]\nenv_key = \"OLD\"\n",
+            "http://localhost:4141",
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+        let document = output.parse::<DocumentMut>().unwrap();
+        assert_eq!(document["model_provider"].as_str(), Some(CODEX_PROVIDER));
+        assert!(
+            document["model_providers"][CODEX_PROVIDER]
+                .as_table()
+                .unwrap()
+                .get("env_key")
+                .is_none()
+        );
+        assert!(
+            config_with_codex_integration(
+                "broken = [",
+                "http://localhost:4141",
+                false,
+                false,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            config_with_codex_integration(
+                "model_providers = 1\n",
+                "http://localhost:4141",
+                false,
+                false,
+                false
             )
             .is_err()
         );

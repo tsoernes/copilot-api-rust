@@ -27,6 +27,8 @@ struct Cli {
 enum Command {
     /// Authenticate with GitHub using the device flow.
     Auth,
+    /// Configure a Codex provider and copilot-api profile.
+    SetupCodex(SetupCodexArgs),
     /// Refresh Codex's model catalogue from this gateway's available models.
     UpdateCodexModels(CodexModelsArgs),
     /// Serve the supported Copilot-backed API routes.
@@ -45,6 +47,18 @@ struct CodexModelsArgs {
     /// Set Codex's top-level model_catalog_json setting to the refreshed catalog.
     #[arg(long)]
     activate: bool,
+}
+
+#[derive(Args)]
+struct SetupCodexArgs {
+    #[arg(long, default_value = "http://127.0.0.1:4141")]
+    endpoint: String,
+    #[arg(long, env = "COPILOT_API_KEY", hide_env_values = true)]
+    api_key: Option<String>,
+    #[arg(long)]
+    activate: bool,
+    #[arg(long, env = "COPILOT_API_RESPONSES_WEBSOCKETS")]
+    responses_websockets: bool,
 }
 
 #[derive(Args)]
@@ -86,6 +100,37 @@ async fn main() -> Result<()> {
             let token = github.poll_device_token(&code).await?;
             github.save_github_token(&token)?;
             println!("GitHub token saved.");
+        }
+        Command::SetupCodex(SetupCodexArgs {
+            endpoint,
+            api_key,
+            activate,
+            responses_websockets,
+        }) => {
+            if api_key.as_ref().is_some_and(|key| key.is_empty()) {
+                bail!("API key must not be empty");
+            }
+            let summary = codex_catalog::setup_codex(
+                &endpoint,
+                api_key.as_deref(),
+                responses_websockets,
+                activate,
+            )?;
+            println!(
+                "Codex setup {}: provider {}; profile {}. {}",
+                if summary.config_updated || summary.profile_updated {
+                    "updated"
+                } else {
+                    "unchanged"
+                },
+                summary.config_path.display(),
+                summary.profile_path.display(),
+                if summary.active {
+                    "copilot-api is the top-level provider"
+                } else {
+                    "use codex --profile copilot-api; the top-level provider was not changed"
+                },
+            );
         }
         Command::UpdateCodexModels(CodexModelsArgs {
             listen,
@@ -183,7 +228,11 @@ async fn main() -> Result<()> {
                         })
                         .await
                 });
-                launch_startup_codex_catalog_refresh(endpoint.clone(), api_key.clone());
+                launch_startup_codex_catalog_refresh(
+                    endpoint.clone(),
+                    api_key.clone(),
+                    responses_websockets,
+                );
                 let result = monitor::run(&endpoint, api_key, &mut server_task, logs, false).await;
                 let _ = shutdown_tx.send(());
                 if !server_task.is_finished() {
@@ -198,7 +247,11 @@ async fn main() -> Result<()> {
                 return result;
             }
             let server_endpoint = local_endpoint(listener.local_addr()?);
-            launch_startup_codex_catalog_refresh(server_endpoint, api_key.clone());
+            launch_startup_codex_catalog_refresh(
+                server_endpoint,
+                api_key.clone(),
+                responses_websockets,
+            );
             eprintln!("Listening on http://{}", listener.local_addr()?);
             if listener.local_addr()?.ip().is_loopback() {
                 eprintln!(
@@ -288,10 +341,30 @@ async fn run_attached_monitor(
     result
 }
 
-fn launch_startup_codex_catalog_refresh(endpoint: String, api_key: Option<String>) {
+fn launch_startup_codex_catalog_refresh(
+    endpoint: String,
+    api_key: Option<String>,
+    responses_websockets: bool,
+) {
     tokio::spawn(async move {
         // Let Axum enter its accept loop before making the local models request.
         tokio::time::sleep(Duration::from_millis(300)).await;
+        match codex_catalog::setup_codex_if_present(
+            &endpoint,
+            api_key.as_deref(),
+            responses_websockets,
+        ) {
+            Ok(Some(summary)) => tracing::info!(
+                config_updated = summary.config_updated,
+                profile_updated = summary.profile_updated,
+                "Updated Codex provider profile at API startup"
+            ),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(
+                error = %error,
+                "Could not configure Codex provider at API startup; gateway will continue"
+            ),
+        }
         match codex_catalog::refresh_from_endpoint(&endpoint, api_key, true).await {
             Ok(summary) => tracing::info!(
                 models = summary.model_ids.len(),
