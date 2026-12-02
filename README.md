@@ -76,7 +76,7 @@ This is the basic Copilot-focused subset currently implemented; it does not prov
 Install a prebuilt Linux x64 binary without compiling it locally:
 
 ```fish
-set version 0.1.0
+set version 0.1.1
 set archive copilot-api-rust-v$version-x86_64-unknown-linux-gnu.tar.gz
 set base https://github.com/tsoernes/copilot-api-rust/releases/download/v$version
 curl -fLO $base/$archive
@@ -87,9 +87,9 @@ mkdir -p ~/.local/bin
 install -m 755 copilot-api-rust-v$version-x86_64-unknown-linux-gnu/copilot-api-rust ~/.local/bin/copilot-api-rust
 ```
 
-Available `v0.1.0` archives cover Linux x64/ARM64, Apple Silicon macOS, and
+Available `v0.1.1` archives cover Linux x64/ARM64, Apple Silicon macOS, and
 Windows x64. Choose the matching archive from the
-[GitHub Releases page](https://github.com/tsoernes/copilot-api-rust/releases/tag/v0.1.0)
+[GitHub Releases page](https://github.com/tsoernes/copilot-api-rust/releases/tag/v0.1.1)
 and verify its adjacent `.sha256` file.
 
 The crate is published on [crates.io](https://crates.io/crates/copilot-api-rust).
@@ -97,7 +97,7 @@ Install a prebuilt binary with `cargo-binstall` (recommended when a matching
 release asset is available):
 
 ```fish
-cargo binstall copilot-api-rust@0.1.0
+cargo binstall copilot-api-rust@0.1.1
 ```
 
 This downloads the matching GitHub Release archive for the current platform;
@@ -111,7 +111,7 @@ verification, but this project currently publishes no signatures, so use
 To compile from crates.io instead:
 
 ```fish
-cargo install copilot-api-rust@0.1.0 --locked
+cargo install copilot-api-rust@0.1.1 --locked
 ```
 
 To build from this repository instead:

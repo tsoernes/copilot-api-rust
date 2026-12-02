@@ -1,6 +1,6 @@
 [package]
 name = "copilot-api-rust"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 description = "A Rust Copilot-compatible API proxy for a limited subset of copilot-api"

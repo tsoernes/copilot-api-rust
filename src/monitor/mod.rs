@@ -468,7 +468,7 @@ impl App {
                             model,
                             self.summary.as_ref(),
                             &filtered,
-                            catalog_ui::details_width(width),
+                            catalog_ui::details_width(width, &filtered),
                             self.exact_counts,
                         )
                     })

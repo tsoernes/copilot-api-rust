@@ -413,22 +413,49 @@ fn details(
     lines
 }
 
-// Render generated text in bounded physical lines. A half-width budget for
+// Render generated text in bounded physical lines, preferring word boundaries.
+// Long words and URLs are split only when necessary. A half-width budget for
 // non-ASCII is conservative for wide Unicode, so metadata cannot clip.
 fn wrap_lines(lines: Vec<String>, width: usize) -> Vec<String> {
     let mut result = Vec::new();
     for line in lines {
-        let chunk = if line.is_ascii() {
+        let budget = if line.is_ascii() {
             width.max(1)
         } else {
             (width / 2).max(1)
         };
-        let chars: Vec<char> = line.chars().collect();
-        for part in chars.chunks(chunk) {
-            result.push(part.iter().collect());
-        }
-        if chars.is_empty() {
+        if line.is_empty() {
             result.push(String::new());
+            continue;
+        }
+
+        let mut current = String::new();
+        let mut current_width = 0usize;
+        for word in line.split_whitespace() {
+            let word_width = word.chars().count();
+            if current_width > 0 && current_width + 1 + word_width <= budget {
+                current.push(' ');
+                current.push_str(word);
+                current_width += 1 + word_width;
+                continue;
+            }
+            if current_width > 0 {
+                result.push(std::mem::take(&mut current));
+                current_width = 0;
+            }
+            let mut chars = word.chars();
+            while chars.as_str().chars().count() > budget {
+                let chunk: String = chars.by_ref().take(budget).collect();
+                result.push(chunk);
+            }
+            let remainder: String = chars.collect();
+            if !remainder.is_empty() {
+                current = remainder;
+                current_width = current.chars().count();
+            }
+        }
+        if !current.is_empty() {
+            result.push(current);
         }
     }
     result
@@ -456,14 +483,31 @@ pub(super) fn detail_line_count(
     .len()
 }
 
-pub(super) fn details_width(width: u16) -> u16 {
-    if width >= 120 {
-        Layout::horizontal([Constraint::Ratio(1, 3), Constraint::Ratio(2, 3)])
-            .split(Rect::new(0, 0, width, 1))[1]
-            .width
-    } else {
-        width
-    }
+fn model_column_width(models: &[CatalogModel]) -> u16 {
+    u16::try_from(
+        models
+            .iter()
+            .map(|model| label(Some(&model.id)).chars().count() + 2)
+            .max()
+            .unwrap_or(8),
+    )
+    .unwrap_or(u16::MAX)
+}
+
+fn model_table_width(models: &[CatalogModel]) -> u16 {
+    // Fixed metric columns, inter-column spacing, and the two table borders.
+    model_column_width(models).saturating_add(43)
+}
+
+fn horizontal_details_width(width: u16, models: &[CatalogModel]) -> Option<u16> {
+    const MIN_DETAILS_WIDTH: u16 = 34;
+    let selector = model_table_width(models).max(width.saturating_mul(3) / 5);
+    let details = width.saturating_sub(selector);
+    (details >= MIN_DETAILS_WIDTH).then_some(details)
+}
+
+pub(super) fn details_width(width: u16, models: &[CatalogModel]) -> u16 {
+    horizontal_details_width(width, models).unwrap_or(width)
 }
 
 pub(super) fn render(frame: &mut Frame<'_>, area: Rect, view: &CatalogView<'_>) {
@@ -495,9 +539,9 @@ pub(super) fn render(frame: &mut Frame<'_>, area: Rect, view: &CatalogView<'_>) 
         return;
     }
     let selected = view.selected.min(models.len() - 1);
-    let horizontal = area.width >= 120;
-    let sections = if horizontal {
-        Layout::horizontal([Constraint::Ratio(1, 3), Constraint::Ratio(2, 3)]).split(area)
+    let horizontal_details_width = horizontal_details_width(area.width, models);
+    let sections = if let Some(details_width) = horizontal_details_width {
+        Layout::horizontal([Constraint::Min(0), Constraint::Length(details_width)]).split(area)
     } else {
         let list_height = 11.min(area.height.saturating_sub(3));
         Layout::vertical([Constraint::Length(list_height), Constraint::Min(3)]).split(area)
@@ -580,34 +624,36 @@ pub(super) fn render(frame: &mut Frame<'_>, area: Rect, view: &CatalogView<'_>) 
                 Style::default()
             })
         });
-    let table = Table::new(
-        rows,
+    let compact_table = list_sections[1].width < model_table_width(models);
+    let table_constraints = if compact_table {
         [
-            Constraint::Min(10),
+            Constraint::Min(model_column_width(models)),
+            Constraint::Length(0),
+            Constraint::Length(0),
+            Constraint::Length(0),
+            Constraint::Length(0),
+            Constraint::Length(0),
+        ]
+    } else {
+        [
+            Constraint::Length(model_column_width(models)),
             Constraint::Length(5),
             Constraint::Length(6),
-            Constraint::Length(10),
-            Constraint::Length(11),
-            Constraint::Length(14),
-        ],
-    )
-    .header(
-        Row::new([
-            "Model",
-            "Input",
-            "Output",
-            "Long input",
-            "Long output",
-            "Context length",
-        ])
-        .style(
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-    )
-    .column_spacing(1)
-    .block(panel("Models · credits / 1M"));
+            Constraint::Length(8),
+            Constraint::Length(9),
+            Constraint::Length(8),
+        ]
+    };
+    let table = Table::new(rows, table_constraints)
+        .header(
+            Row::new(["Model", "Input", "Output", "L input", "L output", "Context"]).style(
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        )
+        .column_spacing(if compact_table { 0 } else { 1 })
+        .block(panel("Models · credits / 1M"));
     frame.render_widget(table, list_sections[1]);
 
     let lines = wrap_lines(
@@ -638,6 +684,28 @@ mod tests {
     #[test]
     fn terminal_labels_strip_control_and_bidirectional_overrides() {
         assert_eq!(clean("safe\u{1b}[31m\u{202e}name"), "safe[31mname");
+    }
+
+    #[test]
+    fn details_wrap_at_words_and_split_only_long_words() {
+        assert_eq!(
+            wrap_lines(vec!["short words wrap cleanly".into()], 12),
+            ["short words", "wrap cleanly"]
+        );
+        assert_eq!(
+            wrap_lines(vec!["abcdefghijk".into()], 4),
+            ["abcd", "efgh", "ijk"]
+        );
+    }
+
+    #[test]
+    fn wide_catalog_favours_model_width_over_details() {
+        let models = fixture();
+        assert_eq!(
+            details_width(200, &models),
+            80,
+            "details should occupy 2/5 of a wide catalog"
+        );
     }
 
     fn text(terminal: &Terminal<TestBackend>) -> String {
@@ -1013,7 +1081,7 @@ mod tests {
                 &models[0],
                 Some(&summary),
                 &models,
-                details_width(width),
+                details_width(width, &models),
                 true,
             ) {
                 view.detail_scroll = scroll as u16;
