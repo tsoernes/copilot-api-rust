@@ -73,7 +73,7 @@ impl MonitorClient {
             .redirect(Policy::none())
             .connect_timeout(Duration::from_secs(3))
             .timeout(TIMEOUT)
-            .user_agent("copilot-api-rust-monitor/0.1.1")
+            .user_agent("copilot-api-rust-monitor/0.1.2")
             .build()
             .context("building local monitoring client")?;
         Ok(Self {

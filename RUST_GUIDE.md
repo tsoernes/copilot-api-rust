@@ -28,7 +28,13 @@ This is an experimental pass-through for undocumented internal endpoints, not a 
 
 ## systemd user service
 
-The repository includes [`systemd/copilot-api-rust.service`](systemd/copilot-api-rust.service). To install and enable it for this checkout, run these commands from the repository root:
+The one-command installer asks whether to install and enable this service when
+run interactively on Linux with a usable systemd user manager. Use
+`COPILOT_API_RUST_INSTALL_SERVICE=1` to accept non-interactively or `0` to
+suppress the prompt. The repository also includes
+[`systemd/copilot-api-rust.service`](systemd/copilot-api-rust.service). To
+install and enable it for this checkout, run these commands from the repository
+root:
 
 ```fish
 mkdir -p $HOME/.local/bin $HOME/.config/systemd/user

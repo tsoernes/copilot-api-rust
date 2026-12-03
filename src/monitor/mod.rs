@@ -13,7 +13,10 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use crossterm::{
-    event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    event::{
+        DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyCode, KeyEvent,
+        KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    },
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
@@ -106,7 +109,8 @@ impl Screen {
         }
         enable_raw_mode().context("enable terminal raw mode")?;
         let mut output = io::stdout();
-        if let Err(error) = execute!(output, EnterAlternateScreen) {
+        if let Err(error) = execute!(output, EnterAlternateScreen, EnableMouseCapture) {
+            let _ = execute!(output, DisableMouseCapture);
             let _ = execute!(output, LeaveAlternateScreen);
             let _ = disable_raw_mode();
             return Err(error).context("enter alternate screen");
@@ -124,7 +128,11 @@ impl Screen {
 impl Drop for Screen {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
-        let _ = execute!(self.terminal.backend_mut(), LeaveAlternateScreen);
+        let _ = execute!(
+            self.terminal.backend_mut(),
+            DisableMouseCapture,
+            LeaveAlternateScreen
+        );
         let _ = self.terminal.show_cursor();
     }
 }
@@ -882,6 +890,175 @@ impl App {
             _ => Action::None,
         }
     }
+
+    fn mouse(&mut self, event: MouseEvent, width: u16, height: u16) -> Action {
+        const HEADER_HEIGHT: u16 = 5;
+        if self.confirm_billing || width < 42 || height < 10 {
+            return Action::None;
+        }
+        if event.kind == MouseEventKind::Down(MouseButton::Left)
+            && event.row == 3
+            && event.column < width
+        {
+            self.tab = (usize::from(event.column) * 6 / usize::from(width)).min(5);
+            self.catalog_filter_active = false;
+            return Action::None;
+        }
+        if self.show_event_error && matches!(event.kind, MouseEventKind::ScrollUp) {
+            self.detail_scroll = self.detail_scroll.saturating_sub(1);
+            return Action::None;
+        }
+        if self.show_event_error && matches!(event.kind, MouseEventKind::ScrollDown) {
+            self.detail_scroll = self.detail_scroll.saturating_add(1);
+            return Action::None;
+        }
+        if self.show_event_error && event.kind == MouseEventKind::Down(MouseButton::Left) {
+            self.show_event_error = false;
+            self.detail_scroll = 0;
+            return Action::None;
+        }
+        if matches!(event.kind, MouseEventKind::ScrollUp) {
+            if self.tab == 5 {
+                let filtered = self.filtered_catalog();
+                if !filtered.is_empty()
+                    && catalog_ui::details_width(width, &filtered) < width
+                    && event.column
+                        >= width.saturating_sub(catalog_ui::details_width(width, &filtered))
+                {
+                    self.catalog_detail_scroll = self.catalog_detail_scroll.saturating_sub(1);
+                    return Action::None;
+                }
+            } else if self.tab == 2 && self.show_model_detail {
+                self.model_detail_scroll = self.model_detail_scroll.saturating_sub(1);
+                return Action::None;
+            } else if self.tab == 3 && self.show_event_detail {
+                self.detail_scroll = self.detail_scroll.saturating_sub(1);
+                return Action::None;
+            }
+            return self.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        }
+        if matches!(event.kind, MouseEventKind::ScrollDown) {
+            if self.tab == 5 {
+                let filtered = self.filtered_catalog();
+                if !filtered.is_empty()
+                    && catalog_ui::details_width(width, &filtered) < width
+                    && event.column
+                        >= width.saturating_sub(catalog_ui::details_width(width, &filtered))
+                {
+                    let maximum = filtered
+                        .get(self.catalog_selected)
+                        .map(|model| {
+                            catalog_ui::detail_line_count(
+                                model,
+                                self.summary.as_ref(),
+                                &filtered,
+                                catalog_ui::details_width(width, &filtered),
+                                self.exact_counts,
+                            )
+                        })
+                        .unwrap_or(0);
+                    self.catalog_detail_scroll = self
+                        .catalog_detail_scroll
+                        .saturating_add(1)
+                        .min(u16::try_from(maximum.saturating_sub(1)).unwrap_or(u16::MAX));
+                    return Action::None;
+                }
+            } else if self.tab == 2 && self.show_model_detail {
+                self.model_detail_scroll = self.model_detail_scroll.saturating_add(1);
+                return Action::None;
+            } else if self.tab == 3 && self.show_event_detail {
+                self.detail_scroll = self.detail_scroll.saturating_add(1);
+                return Action::None;
+            }
+            return self.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+        if event.kind != MouseEventKind::Down(MouseButton::Left)
+            || event.row < HEADER_HEIGHT
+            || event.row >= height.saturating_sub(2)
+        {
+            return Action::None;
+        }
+
+        let relative = usize::from(event.row.saturating_sub(HEADER_HEIGHT));
+        match self.tab {
+            2 if !self.show_model_detail => {
+                let index = self.model_offset.saturating_add(relative.saturating_sub(2));
+                let maximum = self
+                    .summary
+                    .as_ref()
+                    .and_then(|v| v.get("byModel"))
+                    .and_then(Value::as_array)
+                    .map(|rows| rows.len().saturating_sub(1))
+                    .unwrap_or(0);
+                self.model_offset = index.min(maximum);
+            }
+            3 if !self.show_event_detail => {
+                let index = self.event_offset.saturating_add(relative.saturating_sub(2));
+                let rows = self
+                    .events
+                    .as_ref()
+                    .and_then(|v| v.get("items"))
+                    .and_then(Value::as_array);
+                let maximum = rows.map(|rows| rows.len().saturating_sub(1)).unwrap_or(0);
+                let previous = self.event_offset;
+                self.event_offset = index.min(maximum);
+                if self.event_offset == previous
+                    && rows.is_some_and(|rows| {
+                        rows.get(self.event_offset)
+                            .and_then(|row| row.get("request_outcome"))
+                            .and_then(Value::as_str)
+                            == Some("error")
+                    })
+                {
+                    self.show_event_error = true;
+                    self.detail_scroll = 0;
+                }
+            }
+            4 => {
+                let previous = self.session_offset;
+                let index = self
+                    .session_offset
+                    .saturating_add(relative.saturating_sub(2));
+                let maximum = self
+                    .sessions
+                    .as_ref()
+                    .and_then(|v| v.get("items"))
+                    .and_then(Value::as_array)
+                    .map(|rows| rows.len().saturating_sub(1))
+                    .unwrap_or(0);
+                self.session_offset = index.min(maximum);
+                if self.session_offset != previous {
+                    self.session_rates = None;
+                    return Action::Usage;
+                }
+            }
+            5 => {
+                let filtered = self.filtered_catalog();
+                if filtered.is_empty() {
+                    return Action::None;
+                }
+                let selector_width = if catalog_ui::details_width(width, &filtered) < width {
+                    width.saturating_sub(catalog_ui::details_width(width, &filtered))
+                } else {
+                    width
+                };
+                if event.column >= selector_width {
+                    return Action::None;
+                }
+                let table_height = usize::from(height.saturating_sub(HEADER_HEIGHT + 2 + 5));
+                let visible = table_height.saturating_sub(3).max(1);
+                let selected = self.catalog_selected.min(filtered.len() - 1);
+                let start = selected.saturating_sub(visible.saturating_sub(1));
+                let clicked = relative.saturating_sub(7);
+                self.catalog_selected = start
+                    .saturating_add(clicked)
+                    .min(filtered.len().saturating_sub(1));
+                self.catalog_detail_scroll = 0;
+            }
+            _ => {}
+        }
+        Action::None
+    }
 }
 #[derive(Debug, PartialEq, Eq)]
 enum Action {
@@ -1103,7 +1280,7 @@ pub async fn run(
         })?;
         tokio::select! {
             event = input.next() => {
-                let action = match event { Some(Ok(Event::Key(key))) => { let size = screen.terminal.size()?; app.key_in_terminal(key, size.width, size.height) }, Some(Ok(Event::Resize(width, height))) => { if width < 42 || height < 10 { app.confirm_billing = false; } Action::None }, Some(Ok(_)) => Action::None, Some(Err(error)) => return Err(error).context("reading terminal input"), None => break };
+                let action = match event { Some(Ok(Event::Key(key))) => { let size = screen.terminal.size()?; app.key_in_terminal(key, size.width, size.height) }, Some(Ok(Event::Mouse(mouse))) => { let size = screen.terminal.size()?; app.mouse(mouse, size.width, size.height) }, Some(Ok(Event::Resize(width, height))) => { if width < 42 || height < 10 { app.confirm_billing = false; } Action::None }, Some(Ok(_)) => Action::None, Some(Err(error)) => return Err(error).context("reading terminal input"), None => break };
                 if action == Action::Quit { break; }
                 if action == Action::OpenBilling {
                     match std::process::Command::new("xdg-open").arg("https://github.com/settings/copilot/features")
@@ -1327,6 +1504,59 @@ mod tests {
         assert_eq!(entries.len(), 16);
         assert!(!entries.back().unwrap().contains('\u{1b}'));
         assert!(entries.back().unwrap().ends_with("-29"));
+    }
+
+    #[test]
+    fn mouse_switches_tabs_and_selects_rows() {
+        let mut app = App {
+            page: 1,
+            summary: Some(serde_json::json!({
+                "byModel":[{"model":"a"},{"model":"b"},{"model":"c"}]
+            })),
+            events: Some(serde_json::json!({
+                "items":[
+                    {"id":1,"request_outcome":"completed"},
+                    {"id":2,"request_outcome":"error"}
+                ]
+            })),
+            ..App::default()
+        };
+        app.mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 50,
+                row: 3,
+                modifiers: KeyModifiers::NONE,
+            },
+            100,
+            30,
+        );
+        assert_eq!(app.tab, 3);
+
+        app.tab = 2;
+        app.mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 20,
+                row: 9,
+                modifiers: KeyModifiers::NONE,
+            },
+            100,
+            30,
+        );
+        assert_eq!(app.model_offset, 2);
+
+        app.mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 20,
+                row: 9,
+                modifiers: KeyModifiers::NONE,
+            },
+            100,
+            30,
+        );
+        assert_eq!(app.model_offset, 1);
     }
 
     #[test]

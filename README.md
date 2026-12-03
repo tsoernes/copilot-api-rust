@@ -36,9 +36,11 @@ curl -fsSL https://raw.githubusercontent.com/tsoernes/copilot-api-rust/rust-port
 ```
 
 The script installs to `~/.local/bin`, prints GitHub's device-login URL and
-code when needed, and then runs `copilot-api-rust monitor`. The monitor reuses
-an API already running on `127.0.0.1:4141`; otherwise it starts one and stops
-that child when you quit.
+code when needed, and asks before installing and enabling the Linux systemd
+user service. Press Enter to skip automatic startup. If enabled, the service
+starts at login and the final command attaches the terminal monitor to it.
+Otherwise the monitor starts a temporary API and stops that child when you quit.
+In either case the monitor reuses an API already running on `127.0.0.1:4141`.
 
 Review the installer before running it:
 
@@ -48,7 +50,9 @@ less install.sh
 bash install.sh
 ```
 
-To install without signing in or opening the monitor, set
+Set `COPILOT_API_RUST_INSTALL_SERVICE=1` to accept service installation
+non-interactively, or `0` to decline without prompting. To install without
+signing in, prompting for the service, or opening the monitor, set
 `COPILOT_API_RUST_INSTALL_ONLY=1`. The installer is available for Linux and
 macOS on x86_64 and ARM64. Windows users should use `cargo-binstall` or the
 release ZIP below.
@@ -76,7 +80,7 @@ This is the basic Copilot-focused subset currently implemented; it does not prov
 Install a prebuilt Linux x64 binary without compiling it locally:
 
 ```fish
-set version 0.1.1
+set version 0.1.2
 set archive copilot-api-rust-v$version-x86_64-unknown-linux-gnu.tar.gz
 set base https://github.com/tsoernes/copilot-api-rust/releases/download/v$version
 curl -fLO $base/$archive
@@ -87,9 +91,9 @@ mkdir -p ~/.local/bin
 install -m 755 copilot-api-rust-v$version-x86_64-unknown-linux-gnu/copilot-api-rust ~/.local/bin/copilot-api-rust
 ```
 
-Available `v0.1.1` archives cover Linux x64/ARM64, Apple Silicon macOS, and
+Available `v0.1.2` archives cover Linux x64/ARM64, Apple Silicon macOS, and
 Windows x64. Choose the matching archive from the
-[GitHub Releases page](https://github.com/tsoernes/copilot-api-rust/releases/tag/v0.1.1)
+[GitHub Releases page](https://github.com/tsoernes/copilot-api-rust/releases/tag/v0.1.2)
 and verify its adjacent `.sha256` file.
 
 The crate is published on [crates.io](https://crates.io/crates/copilot-api-rust).
@@ -97,7 +101,7 @@ Install a prebuilt binary with `cargo-binstall` (recommended when a matching
 release asset is available):
 
 ```fish
-cargo binstall copilot-api-rust@0.1.1
+cargo binstall copilot-api-rust@0.1.2
 ```
 
 This downloads the matching GitHub Release archive for the current platform;
@@ -111,7 +115,7 @@ verification, but this project currently publishes no signatures, so use
 To compile from crates.io instead:
 
 ```fish
-cargo install copilot-api-rust@0.1.1 --locked
+cargo install copilot-api-rust@0.1.2 --locked
 ```
 
 To build from this repository instead:
@@ -122,8 +126,10 @@ cargo build --locked --release
 ./target/release/copilot-api-rust monitor
 ```
 
-The monitor opens the terminal dashboard and reuses a matching server if one
-is already running; otherwise it starts its own. The server listens on
+The monitor opens the terminal dashboard with keyboard and mouse support:
+click a view, model, request, or session; use the wheel to move selections or
+scroll details. It reuses a matching server if one is already running;
+otherwise it starts its own. The server listens on
 `127.0.0.1:4141` by default. GitHub device sign-in stores credentials
 in the user data directory; alternatively set `COPILOT_API_GITHUB_TOKEN`.
 An active GitHub Copilot entitlement is required. Protect credentials and
